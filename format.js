@@ -60,6 +60,10 @@ function dayKey(ms) {
   return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate());
 }
 
+function hourOf(ms) {
+  return new Date(localMs(ms)).getUTCHours();
+}
+
 function startOfDay(ms) {
   const t = Number(ms) || 0;
   const d = new Date(localMs(t));
@@ -299,6 +303,18 @@ function buildActivityGrid(nowMs, dayStats) {
     }
   }
 
+  // 当前连续：从今天往前数连续有 Token 的本地天数；今天还没有用量时从昨天开始（今天未用不算断）。
+  // 与热力图/趋势同一消息扫描口径；stats API 的 streak 口径不同，可能把最长连续当成 streak。
+  let currentStreak = 0;
+  const todayRec = totals[dayKey(end)];
+  let cursor = todayRec && todayRec.tokens > 0 ? end : addDays(end, -1);
+  for (let i = 0; i < HEAT_WEEKS * 7; i++) {
+    const rec = totals[dayKey(cursor)];
+    if (!(rec && typeof rec.tokens === "number" && rec.tokens > 0)) break;
+    currentStreak++;
+    cursor = addDays(cursor, -1);
+  }
+
   return {
     weeks: weeks,
     months: labels,
@@ -310,11 +326,12 @@ function buildActivityGrid(nowMs, dayStats) {
     maxWeekly: Math.max.apply(null, weeklyTokens),
     maxCum: cumTokens[HEAT_WEEKS - 1] || 0,
     longestStreak: longestStreak,
+    currentStreak: currentStreak,
   };
 }
 
 // 7d/30d：最近 N 天每日；all：最近 12 个自然月按月聚合。
-function buildTrend(range, nowMs, dayStats) {
+function buildTrend(range, nowMs, dayStats, hours) {
   const totals = dayStats || {};
   const end = startOfDay(nowMs);
 
@@ -344,6 +361,40 @@ function buildTrend(range, nowMs, dayStats) {
       });
     });
     return { title: "每月 Token 趋势图", points: months };
+  }
+
+  if (range === "today") {
+    const key = dayKey(end);
+    const d = new Date(localMs(end));
+    const label = d.getUTCMonth() + 1 + "月" + d.getUTCDate() + "日";
+    // 有按小时数据时画当天 0–23 时的小时趋势；没有时退回单点。
+    if (hours && hours.length === 24) {
+      const hourly = [];
+      for (let h = 0; h < 24; h++) {
+        const rec = hours[h] || null;
+        hourly.push({
+          key: String(h),
+          label: h + "时",
+          fullLabel: label + " " + pad2(h) + ":00",
+          total: rec ? rec.tokens || 0 : 0,
+          models: rec && rec.models ? rec.models : {},
+        });
+      }
+      return { title: "今日 Token 趋势图", points: hourly };
+    }
+    const rec = totals[key] || null;
+    return {
+      title: "今日 Token 趋势图",
+      points: [
+        {
+          key: key,
+          label: label,
+          fullLabel: label,
+          total: rec ? rec.tokens || 0 : 0,
+          models: rec && rec.models ? rec.models : {},
+        },
+      ],
+    };
   }
 
   const n = range === "7d" ? 7 : 30;
@@ -396,22 +447,42 @@ function rankModels(points, limit) {
   return shown;
 }
 
-// X 轴刻度：12 个点以内全部显示，更多时均匀取 maxTicks 个并保留首尾。
-function pickAxisTicks(n, maxTicks) {
-  const count = Number(n) || 0;
-  if (count <= 0) return [];
-  if (count <= 12) {
-    const all = [];
-    for (let i = 0; i < count; i++) all.push(i);
-    return all;
+// 估算文本宽度（px）：CJK 等宽字符按字号，ASCII 按 0.6 字号（与原型 textWidth 一致）。
+function textWidth(str, size) {
+  let w = 0;
+  for (let k = 0; k < str.length; k++) {
+    w += str.charCodeAt(k) > 255 ? size : size * 0.6;
   }
-  const cap = maxTicks || 6;
-  const out = [];
-  for (let k = 0; k < cap; k++) {
-    const idx = Math.round((k * (count - 1)) / (cap - 1));
-    if (out.indexOf(idx) < 0) out.push(idx);
+  return w;
+}
+
+// X 轴刻度：按标签估算宽度与点间距避让（保留首尾），避免标签互相重叠。
+function pickAxisTicks(points, xs, fontSize, minGap) {
+  const n = points && points.length ? points.length : 0;
+  if (n <= 0 || !xs || xs.length < n) return [];
+  if (n === 1) return [0];
+  const size = fontSize || 11;
+  const gap = minGap || 14;
+  const widths = points.map(function (p) {
+    return textWidth(String((p && p.label) || ""), size);
+  });
+  const keep = [0];
+  let lastEdge = xs[0] + widths[0] / 2;
+  for (let k = 1; k < n - 1; k++) {
+    const left = xs[k] - widths[k] / 2;
+    if (left >= lastEdge + gap) {
+      keep.push(k);
+      lastEdge = xs[k] + widths[k] / 2;
+    }
   }
-  return out;
+  const lastLeft = xs[n - 1] - widths[n - 1] / 2;
+  while (keep.length > 1) {
+    const top = keep[keep.length - 1];
+    if (xs[top] + widths[top] / 2 + gap <= lastLeft) break;
+    keep.pop();
+  }
+  keep.push(n - 1);
+  return keep;
 }
 
 function clamp(v, lo, hi) {
@@ -463,6 +534,7 @@ module.exports = {
   pad2: pad2,
   setUtcOffsetProvider: setUtcOffsetProvider,
   dayKey: dayKey,
+  hourOf: hourOf,
   startOfDay: startOfDay,
   addDays: addDays,
   int: int,
@@ -487,6 +559,7 @@ module.exports = {
   buildActivityGrid: buildActivityGrid,
   buildTrend: buildTrend,
   rankModels: rankModels,
+  textWidth: textWidth,
   pickAxisTicks: pickAxisTicks,
   smoothPath: smoothPath,
   trimCurve: trimCurve,

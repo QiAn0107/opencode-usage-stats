@@ -139,6 +139,7 @@ async function flush(rounds) {
 
 const server = {
   statsCalls: 0,
+  statsPaths: [],
   RequestAsync: async function (method, p) {
     if (server.failStats && p.startsWith("/api/experimental/session/stats")) {
       return { ok: false, status: 500, error: "boom" };
@@ -148,6 +149,7 @@ const server = {
     }
     if (p.startsWith("/api/experimental/session/stats")) {
       server.statsCalls++;
+      server.statsPaths.push(p);
       const isAll = !/from=/.test(p);
       return { ok: true, json: { data: statsPayload(isAll ? "all" : "7d") } };
     }
@@ -175,10 +177,27 @@ const appService = {
   RouteChanged: { Connect: function (cb) { appService._routeCb = cb; } },
   Route: function () { return appService._route; },
 };
+const storeData = {};
+const storeService = {
+  Value: function (name, def) {
+    return {
+      Get: function () { return Object.prototype.hasOwnProperty.call(storeData, name) ? storeData[name] : def; },
+      Set: function (v) { storeData[name] = v; },
+      Version: function () { return 0; },
+      Changed: { Connect: function () {} },
+    };
+  },
+};
 const ctx = {
   GetService: function (name) {
     if (name === "Server") return server;
-    if (name === "Layout") return { OpenSettings: function (id) { ctx._opened = id; } };
+    if (name === "Store") return storeService;
+    if (name === "Layout") {
+      return {
+        OpenSettings: function (id) { ctx._opened = id; },
+        Narrow: function () { return ctx._narrow === true; },
+      };
+    }
     if (name === "System") return { UtcOffset: function () { return 28800; } };
     if (name === "App") return appService;
     throw new Error("unknown service " + name);
@@ -202,6 +221,31 @@ assert.strictEqual(fmtLocal.addDays(fmtLocal.startOfDay(Date.UTC(2026, 11, 30, 6
 assert.strictEqual(fmtLocal.fullDate(Date.UTC(2026, 11, 29, 17, 30)), "2026年12月30日", "fullDate local");
 assert.strictEqual(fmtLocal.lightenHex("#000000", 1), "#ffffff", "lightenHex white");
 assert.strictEqual(fmtLocal.lightenHex("#0b7fff", 0.16), "#3293ff", "lightenHex pads hex channels");
+// axis ticks drop labels that would overlap by estimated text width, keeping first and last
+const axisPts = [];
+for (let i = 0; i < 10; i++) axisPts.push({ label: "12月30日" });
+const axisXs = axisPts.map(function (_, i) { return 20 + i * 40; });
+const axisKeep = fmtLocal.pickAxisTicks(axisPts, axisXs, 11, 14);
+assert.strictEqual(axisKeep[0], 0, "axis keeps first tick");
+assert.strictEqual(axisKeep[axisKeep.length - 1], 9, "axis keeps last tick");
+const labelW = fmtLocal.textWidth("12月30日", 11);
+for (let i = 1; i < axisKeep.length; i++) {
+  assert.ok(
+    axisXs[axisKeep[i]] - labelW / 2 >= axisXs[axisKeep[i - 1]] + labelW / 2 + 14,
+    "axis ticks keep min gap " + axisKeep.join(",")
+  );
+}
+assert.ok(axisKeep.length < axisPts.length, "axis drops overlapping labels");
+const todayT = Date.UTC(2026, 11, 30, 6, 22);
+const todayHours = [];
+for (let h = 0; h < 24; h++) todayHours.push({ tokens: 0, models: {} });
+todayHours[9] = { tokens: 42, models: { "p/m": 42 } };
+const todayTrend = fmtLocal.buildTrend("today", todayT, {}, todayHours);
+assert.strictEqual(todayTrend.points.length, 24, "today trend has 24 hourly points");
+assert.strictEqual(todayTrend.points[9].label, "9时", "hourly point label");
+assert.strictEqual(todayTrend.points[0].total, 0, "empty hour has zero tokens");
+assert.strictEqual(todayTrend.points[9].total, 42, "hourly point tokens");
+assert.strictEqual(todayTrend.points[9].fullLabel, "12月30日 09:00", "hourly point full label");
 assert.ok(ctx._page && ctx._page.id === "usage", "settings page registered");
 assert.strictEqual(ctx._page.title, "用量统计");
 assert.ok(ctx._slot && ctx._slot.id === "usage-entry");
@@ -230,6 +274,7 @@ function texts(root) {
     if (n.t === "text") out.push(n.content);
     if (n.t === "rich") out.push(JSON.stringify(n.c));
     if (n.t === "button" && n.p && n.p.text) out.push(n.p.text);
+    if (n.t === "badge" && n.p && n.p.text) out.push(n.p.text);
   });
   return out;
 }
@@ -264,6 +309,10 @@ function clickLabel(root, label) {
   let allTexts = texts(tree);
   assert.ok(allTexts.includes("累计 Token"), "summary label");
   assert.ok(allTexts.includes("峰值 Token"));
+  const streakStat = find(tree, function (n) { return n.p && n.p.key === "s3"; });
+  const streakVal = find(streakStat, function (n) { return n.t === "text" && n.p && n.p.key === "v"; });
+  assert.strictEqual(streakVal && streakVal.content, "2 天", "current streak uses local-day message scan, not stats API streak");
+  assert.ok(!allTexts.includes("5 天"), "stats API streak is not shown as current streak");
   assert.ok(allTexts.includes("Token 活动"));
   assert.ok(allTexts.includes("时间范围"));
   assert.ok(allTexts.includes("近 7 日") && allTexts.includes("全部"));
@@ -275,6 +324,11 @@ function clickLabel(root, label) {
   const actionsTree = ctx._page.renderActions(view);
   const actionTexts = texts(actionsTree);
   assert.ok(actionTexts.includes("刷新"), "header action has refresh button");
+  assert.ok(actionTexts.includes("本机用量"), "header shows the local-usage badge");
+  assert.ok(
+    find(actionsTree, function (n) { return n.t === "badge" && n.p && n.p.key === "local-badge"; }),
+    "local-usage badge uses the host badge control"
+  );
   assert.ok(
     actionTexts.some(function (t) { return /^更新于 \d\d:\d\d$/.test(t); }),
     "header action has updated time: " + actionTexts.join(" | ")
@@ -451,9 +505,41 @@ function clickLabel(root, label) {
   assert.ok(resetTip && resetTip.p.disabled === true && !resetTip.p.open, "donut tooltip resets on leave");
   assert.strictEqual(resetDonut.p.shapes[0].stroke.hex, "#0b7fff", "arc color resets on leave");
 
+  // 2d) today range: stats query starts at local midnight, trend is a single-point chart, only today's tokens count
+  clickLabel(tree, "今日");
+  await flush();
+  assert.deepStrictEqual(storeData.prefs, { range: "today", heatMode: "daily" }, "today selection is saved to host Store");
+  const todayFrom = "from=" + Math.floor(fmtLocal.startOfDay(Date.now()));
+  assert.ok(
+    server.statsPaths.some(function (p) { return p.indexOf(todayFrom) >= 0; }),
+    "today stats request starts at local midnight: " + todayFrom + " in " + JSON.stringify(server.statsPaths.slice(-3))
+  );
+  tree = ctx._page.render(view);
+  assert.ok(texts(tree).includes("今日概览"), "overview title today");
+  assert.ok(texts(tree).includes("今日 Token 趋势图"), "today trend title");
+  const todayCenter = find(tree, function (n) { return n.t === "col" && n.p && n.p.key === "donut-center"; });
+  assert.ok(find(todayCenter, function (n) { return n.t === "text" && n.p && n.p.key === "v"; }).content === "1,345", "today donut totals only today's tokens");
+  await flush();
+  await new Promise(function (r) { setTimeout(r, 1100); });
+  tree = ctx._page.render(view);
+  let todayCanvas = null;
+  let todayAxis = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p && n.p.key === "trend-canvas") todayCanvas = n;
+    if (n.t === "row" && n.p && n.p.key === "axis") todayAxis = n;
+  });
+  assert.strictEqual(todayCanvas.p.shapes.filter(function (s) { return s.kind === "path"; }).length, 2, "today chart draws 24-hour lines per model");
+  assert.ok(todayAxis && todayAxis.c.length > 4 && todayAxis.c[0].content === "0时", "today axis shows hour labels");
+  const hour12X = 20 + (12 / 23) * 680;
+  todayCanvas.p.onPointerMove({ nx: hour12X / 720, x: hour12X, y: 100, width: 720, height: 200 });
+  tree = ctx._page.render(view);
+  const todayTip = find(tree, function (n) { return n.t === "col" && n.p && n.p.key === "trend-tip"; });
+  assert.ok(todayTip && texts(todayTip).some(function (t) { return String(t).indexOf("12:00") >= 0; }), "today hover tip shows the hour: " + JSON.stringify(texts(todayTip)));
+
   // 3) switch range to 7d
   clickLabel(tree, "近 7 日");
   await flush();
+  assert.deepStrictEqual(storeData.prefs, { range: "7d", heatMode: "daily" }, "range selection is saved to host Store");
   tree = ctx._page.render(view);
   assert.ok(texts(tree).includes("近 7 日概览"), "overview title 7d");
   assert.ok(texts(tree).includes("每日 Token 趋势图"), "daily trend title");
@@ -473,6 +559,7 @@ function clickLabel(root, label) {
 
   // 4) heat mode switching
   clickLabel(tree, "每周");
+  assert.deepStrictEqual(storeData.prefs, { range: "7d", heatMode: "weekly" }, "heat mode selection is saved to host Store");
   tree = ctx._page.render(view);
   let helped = 0;
   walk(tree, function (n) {
@@ -608,6 +695,38 @@ function clickLabel(root, label) {
   errTree = ctx._page.render(view);
   const errTexts2 = texts(errTree);
   assert.ok(!errTexts2.some(function (t) { return String(t).includes("失败："); }), "errors cleared after retry");
+
+  // 9) narrow layout (host Layout.Narrow())
+  ctx._narrow = true;
+  tree = ctx._page.render(view);
+  const narrowSummary = find(tree, function (n) { return n.p && n.p.key === "summary"; });
+  assert.strictEqual(narrowSummary.t, "col", "narrow summary stacks vertically");
+  const narrowOverview = find(tree, function (n) { return n.p && n.p.key === "overview"; });
+  const narrowStats = find(narrowOverview, function (n) { return n.p && n.p.key === "stats"; });
+  assert.strictEqual(narrowStats.t, "col", "narrow overview stats are a 2-row column");
+  assert.strictEqual(narrowStats.c.length, 2, "narrow overview has two rows");
+  assert.ok(narrowStats.c.every(function (r) { return r.t === "row" && r.c.length === 5; }), "each narrow overview row has 3 stats + 2 seps");
+  const narrowMonths = find(tree, function (n) { return n.p && n.p.key === "heat-months"; });
+  assert.ok(narrowMonths.c.every(function (t) { return t.p.size === 10; }), "narrow heat months use 10pt");
+  const narrowUsage = find(tree, function (n) { return n.p && n.p.key === "usage"; });
+  assert.ok(!narrowUsage || narrowUsage.p.gap === 14, "narrow model usage gap");
+  ctx._narrow = false;
+
+  // 10) preferences survive a fresh plugin setup (reload / next launch)
+  clickLabel(tree, "每周");
+  tree = ctx._page.render(view);
+  setupFn(ctx);
+  memoCache.clear(); // a reloaded plugin runtime starts with an empty host render cache
+  tree = ctx._page.render(view);
+  assert.ok(texts(tree).includes("近 7 日概览"), "restores saved range before data loads");
+  await flush();
+  tree = ctx._page.render(view);
+  assert.ok(texts(tree).includes("近 7 日概览"), "restores saved range after restart");
+  let restoredWeekly = 0;
+  walk(tree, function (n) {
+    if (n.t === "box" && n.p && n.p.h === 11 && n.p.help) restoredWeekly++;
+  });
+  assert.ok(restoredWeekly >= 7 * 40, "restores saved heat mode after restart: " + restoredWeekly);
 
   if (contractCheck) {
     const rep = contractCheck.report();

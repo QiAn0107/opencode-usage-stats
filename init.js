@@ -16,6 +16,7 @@ const TOP_MODELS = 6;
 const ICON = "usage-stats:stats";
 
 const RANGES = [
+  { id: "today", label: "今日" },
   { id: "7d", label: "近 7 日" },
   { id: "30d", label: "近 30 日" },
   { id: "all", label: "全部" },
@@ -57,6 +58,32 @@ module.exports = plugin.defineWindow(function (ctx) {
   } catch (e) {}
   const changed = ctx.CreateSignal();
 
+  // 宿主 Store：记住上次选择的时间范围与热力图模式；没有 Store 服务时退回默认值。
+  let prefsStore = null;
+  try {
+    const Store = ctx.GetService("Store");
+    if (Store && typeof Store.Value === "function") {
+      prefsStore = Store.Value("prefs", { range: "all", heatMode: "daily" });
+    }
+  } catch (e) {}
+
+  function readPrefs() {
+    if (!prefsStore) return {};
+    try {
+      const v = prefsStore.Get();
+      return v && typeof v === "object" ? v : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function savePrefs() {
+    if (!prefsStore) return;
+    try {
+      prefsStore.Set({ range: state.range, heatMode: state.heatMode });
+    } catch (e) {}
+  }
+
   let disposed = false;
   let animTimer = null;
   ctx.Disposing.Connect(function () {
@@ -67,9 +94,19 @@ module.exports = plugin.defineWindow(function (ctx) {
     }
   });
 
+  const savedPrefs = readPrefs();
   const state = {
-    range: "all",
-    heatMode: "daily",
+    range:
+      savedPrefs.range === "today" ||
+      savedPrefs.range === "7d" ||
+      savedPrefs.range === "30d" ||
+      savedPrefs.range === "all"
+        ? savedPrefs.range
+        : "all",
+    heatMode:
+      savedPrefs.heatMode === "daily" || savedPrefs.heatMode === "weekly" || savedPrefs.heatMode === "cumulative"
+        ? savedPrefs.heatMode
+        : "daily",
     stats: null,
     statsRange: "",
     statsError: "",
@@ -116,6 +153,15 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function fire() {
     if (!disposed) changed.Fire();
+  }
+
+  // 宿主窗口 < 768px 时切到窄屏布局（与原型 @media 720px 的堆叠方式一致）；Layout.Narrow 是响应式依赖。
+  function isNarrow() {
+    try {
+      return !!(Layout && typeof Layout.Narrow === "function" && Layout.Narrow());
+    } catch (e) {
+      return false;
+    }
   }
 
   // ---------- animation ----------
@@ -291,12 +337,13 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   function setRange(next) {
-    if (next !== "7d" && next !== "30d" && next !== "all") return;
+    if (next !== "today" && next !== "7d" && next !== "30d" && next !== "all") return;
     if (state.range === next) return;
     state.range = next;
     state.trendHover = -1;
     state.hoverModel = "";
     state.animPending = true;
+    savePrefs();
     refreshStats(true);
     if (next !== "all") refreshLifetime(false);
   }
@@ -306,6 +353,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (state.heatMode === next) return;
     state.heatMode = next;
     state.heatHover = -1;
+    savePrefs();
     fire();
   }
 
@@ -385,18 +433,28 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   // ---------- summary strip（lifetime，固定不随范围变化） ----------
-  function renderSummary(lifetime) {
+  function renderSummary(lifetime, narrow) {
     const grid = state.grid;
     const heat = state.heat;
     const items = [
       ["累计 Token", lifetime ? fmt.tokens(fmt.totalTokens(lifetime.tokens)) : "—"],
       ["峰值 Token", grid ? fmt.tokens(grid.maxDaily) : "—"],
       ["最长会话", heat && grid && heat.longestSessionMs > 0 ? fmt.durationText(heat.longestSessionMs) : "—"],
-      ["当前连续", lifetime ? fmt.int(lifetime.streak) + " 天" : "—"],
+      ["当前连续", grid ? fmt.int(grid.currentStreak) + " 天" : "—"],
       ["最长连续", grid ? fmt.int(grid.longestStreak) + " 天" : "—"],
     ];
     const children = [];
     items.forEach(function (pair, i) {
+      if (narrow) {
+        if (i > 0) children.push(ui.box({ key: "sep" + i, w: "full", h: 1, fill: "border-weak" }));
+        children.push(
+          ui.col({ key: "s" + i, w: "full", center: true, gap: 2, py: 12, px: 16 }, [
+            ui.text(pair[1], { key: "v", size: 20, weight: "semibold", tabular: true, color: "text-strong", noWrap: true }),
+            ui.text(pair[0], { key: "l", size: 12, color: "text-weak", noWrap: true }),
+          ])
+        );
+        return;
+      }
       if (i > 0) children.push(ui.box({ key: "sep" + i, w: 1, h: 28, fill: "border-weak", shrink: false }));
       children.push(
         ui.col({ key: "s" + i, grow: 1, minW: 0, center: true, gap: 2, py: 10, px: 6 }, [
@@ -405,7 +463,10 @@ module.exports = plugin.defineWindow(function (ctx) {
         ])
       );
     });
-    return ui.row({ key: "summary", w: "full", align: "center", py: 4, minH: 62, fill: "surface-1", radius: 12 }, children);
+    const boxProps = { key: "summary", w: "full", py: 4, minH: 62, fill: "surface-1", radius: 12 };
+    if (narrow) return ui.col(boxProps, children);
+    boxProps.align = "center";
+    return ui.row(boxProps, children);
   }
 
   // ---------- token activity heatmap ----------
@@ -478,16 +539,16 @@ module.exports = plugin.defineWindow(function (ctx) {
     return ui.row({ key: "heat-grid", w: "full", gap: 2, mt: 14, align: "start" }, cols);
   }
 
-  function renderHeatMonths(months) {
+  function renderHeatMonths(months, narrow) {
     return ui.row(
       { key: "heat-months", w: "full", gap: 2, mt: 10, align: "center" },
       months.map(function (m, i) {
-        return ui.text(m.text, { key: "m" + i, grow: m.span, size: 11, color: "text-weaker", noWrap: true });
+        return ui.text(m.text, { key: "m" + i, grow: m.span, size: narrow ? 10 : 11, color: "text-weaker", noWrap: true });
       })
     );
   }
 
-  function renderHeatCard(dark) {
+  function renderHeatCard(dark, narrow) {
     const palette = palettes(dark);
     const heat = state.heat;
     const grid = state.grid;
@@ -503,7 +564,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     ];
     if (heat && grid) {
       children.push(renderHeatGrid(grid, state.heatMode, palette));
-      children.push(renderHeatMonths(grid.months));
+      children.push(renderHeatMonths(grid.months, narrow));
       if (heat.failed > 0) {
         children.push(
           ui.text("有 " + heat.failed + " 个会话读取失败，热力图可能不完整", {
@@ -550,12 +611,13 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   function rangeTitle(range) {
+    if (range === "today") return "今日概览";
     if (range === "7d") return "近 7 日概览";
     if (range === "30d") return "近 30 日概览";
     return "累计概览";
   }
 
-  function renderRangeOverview(stats) {
+  function renderRangeOverview(stats, narrow) {
     const items = stats
       ? [
           ["Token", fmt.tokens(fmt.totalTokens(stats.tokens))],
@@ -573,18 +635,40 @@ module.exports = plugin.defineWindow(function (ctx) {
           ["请求", "—"],
           ["步数", "—"],
         ];
+    function statItem(pair, i, extra) {
+      return ui.col(Object.assign({ key: "s" + i, grow: 1, minW: 0, center: true, gap: 2 }, extra), [
+        ui.text(pair[1], { key: "v", size: 16, weight: "semibold", tabular: true, color: "text-strong", noWrap: true }),
+        ui.text(pair[0], { key: "l", size: 12, color: "text-weak", noWrap: true }),
+      ]);
+    }
+    const title = ui.text(rangeTitle(state.statsRange || state.range), {
+      key: "title",
+      size: 14,
+      weight: "semibold",
+      color: "text-strong",
+      noWrap: true,
+    });
+    if (narrow) {
+      // 窄屏 3 列 × 2 行，列间保留竖分隔线。
+      const rows = [];
+      for (let r = 0; r < 2; r++) {
+        const rowChildren = [];
+        for (let c = 0; c < 3; c++) {
+          const i = r * 3 + c;
+          if (c > 0) rowChildren.push(ui.box({ key: "sep" + i, w: 1, h: 28, fill: "border-weak", shrink: false }));
+          rowChildren.push(statItem(items[i], i, { py: 6, px: 4 }));
+        }
+        rows.push(ui.row({ key: "r" + r, w: "full", align: "center" }, rowChildren));
+      }
+      return ui.col(CARD, { key: "overview", gap: 10 }, [title, ui.col({ key: "stats", w: "full", gap: 8 }, rows)]);
+    }
     const children = [];
     items.forEach(function (pair, i) {
       if (i > 0) children.push(ui.box({ key: "sep" + i, w: 1, h: 28, fill: "border-weak", shrink: false }));
-      children.push(
-        ui.col({ key: "s" + i, grow: 1, minW: 0, center: true, gap: 2, py: 6, px: 4 }, [
-          ui.text(pair[1], { key: "v", size: 16, weight: "semibold", tabular: true, color: "text-strong", noWrap: true }),
-          ui.text(pair[0], { key: "l", size: 12, color: "text-weak", noWrap: true }),
-        ])
-      );
+      children.push(statItem(pair, i, { py: 6, px: 4 }));
     });
     return ui.col(CARD, { key: "overview", gap: 10 }, [
-      ui.text(rangeTitle(state.statsRange || state.range), { key: "title", size: 14, weight: "semibold", color: "text-strong", noWrap: true }),
+      title,
       ui.row({ key: "stats", w: "full", align: "center" }, children),
     ]);
   }
@@ -596,7 +680,7 @@ module.exports = plugin.defineWindow(function (ctx) {
   function animData(baseSig) {
     if (dataCache.sig === baseSig) return dataCache;
     const ready = !!(state.heat && state.grid);
-    const trend = ready ? fmt.buildTrend(state.range, Date.now(), state.heat.days) : null;
+    const trend = ready ? fmt.buildTrend(state.range, Date.now(), state.heat.days, state.heat.hours) : null;
     const ranked = trend ? fmt.rankModels(trend.points, TOP_MODELS) : [];
     const lineModels = ranked.filter(function (m) { return !m.other; });
     const labels = fmt.modelLabels(lineModels.map(function (m) { return m.key; }));
@@ -642,7 +726,7 @@ module.exports = plugin.defineWindow(function (ctx) {
         }
         return { raw: raw, coords: coords, prefix: prefix, full: raw.length >= 2 ? prefix[raw.length - 1] : "" };
       });
-      geo = { n: n, W: W, H: H, TOP: TOP, BOTTOM: BOTTOM, series: series };
+      geo = { n: n, xs: xs, W: W, H: H, TOP: TOP, BOTTOM: BOTTOM, series: series };
     }
     dataCache.sig = baseSig;
     dataCache.trend = trend;
@@ -724,6 +808,23 @@ module.exports = plugin.defineWindow(function (ctx) {
         });
       }
     });
+
+    // 今日范围只有一个点，没有折线可画：直接画出各模型的点。
+    if (n === 1 && progress >= 1) {
+      lineModels.forEach(function (m, idx) {
+        if ((pts[0].models[m.key] || 0) <= 0) return;
+        const q = geo.series[idx].raw[0];
+        if (!q) return;
+        shapes.push({
+          kind: "circle",
+          center: [q.x, q.y],
+          radius: 4,
+          fill: colors[idx],
+          stroke: "surface-1",
+          strokeWidth: 2,
+        });
+      });
+    }
 
     const hoverIdx = state.trendHover >= 0 && state.trendHover < n ? state.trendHover : -1;
     if (hoverIdx >= 0 && progress >= 1) {
@@ -872,10 +973,10 @@ module.exports = plugin.defineWindow(function (ctx) {
       [gridCanvas, canvas].concat(overlay)
     );
 
-    const ticks = fmt.pickAxisTicks(geo.n);
+    const ticks = fmt.pickAxisTicks(pts, geo.xs, 11, 14);
     const axis = view.Memo("trend-axis", baseSig, function () {
       return ui.row(
-        { key: "axis", w: "full", justify: "between", align: "center", mt: 6 },
+        { key: "axis", w: "full", justify: ticks.length <= 1 ? "center" : "between", align: "center", mt: 6 },
         ticks.map(function (idx) {
           return ui.text(pts[idx].label, { key: "a" + idx, size: 11, color: "text-weaker", noWrap: true });
         })
@@ -931,7 +1032,7 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   // ---------- model usage（环形图 + 明细） ----------
-  function renderModelsCard(view, dark, data, baseSig) {
+  function renderModelsCard(view, dark, data, baseSig, narrow) {
     const palette = palettes(dark);
     const trend = data.trend;
     const ranked = data.ranked;
@@ -1131,7 +1232,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     });
 
     children.push(
-      ui.row({ key: "usage", w: "full", gap: 24, align: "center", wrap: true, mt: 14, px: 6 }, [
+      ui.row({ key: "usage", w: "full", gap: narrow ? 14 : 24, align: "center", wrap: true, mt: 14, px: 6 }, [
         ui.box({ key: "donut-col", grow: 1, minW: 240, center: true }, [donut]),
         listNode,
       ])
@@ -1145,6 +1246,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     const label = busy ? "更新中…" : state.statsAt ? "更新于 " + fmt.clock(state.statsAt) : "";
     // 宿主把 header actions 顶对齐到标题行，向下平移一点与描述行/卡片间距更协调。
     return ui.row({ key: "usage-actions", align: "center", gap: 12, offset: { x: 0, y: 16 } }, [
+      ui.badge({ key: "local-badge", text: "本机用量", variant: "neutral", standard: true }),
       ui.text(label, { key: "updated", size: 12, color: "text-weaker", tabular: true, noWrap: true }),
       ui.button({
         key: "refresh",
@@ -1158,7 +1260,7 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   // ---------- page ----------
-  function renderPage(view) {
+  function renderPage(view, narrow) {
     const dark = view.dark === true;
     if (state.stats === null && !state.statsLoading && !state.statsError) {
       task.delay(0, function () {
@@ -1175,6 +1277,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     // 非动画状态的签名：只有它变化时，静态区块与图表外壳才重新构建（动画每帧只重画两个 canvas）。
     const baseSig = [
       dark ? "d" : "l",
+      narrow ? "n" : "w",
       state.range,
       state.statsRange,
       state.heatMode,
@@ -1197,12 +1300,12 @@ module.exports = plugin.defineWindow(function (ctx) {
     const top = view.Memo("usage-top", baseSig + "|" + state.heatHover, function () {
       const blocks = [];
       const lifetime = state.lifetime || (state.range === "all" ? state.stats : null);
-      blocks.push(renderSummary(lifetime));
+      blocks.push(renderSummary(lifetime, narrow));
       const err = state.statsError || (!lifetime && state.lifetimeError) || "";
       if (err) blocks.push(renderError(err, retryAll, "stats-error"));
-      blocks.push(renderHeatCard(dark));
+      blocks.push(renderHeatCard(dark, narrow));
       blocks.push(renderRangeRow());
-      blocks.push(renderRangeOverview(state.stats));
+      blocks.push(renderRangeOverview(state.stats, narrow));
       return ui.col({ key: "usage-top", w: "full", gap: 16 }, blocks);
     });
 
@@ -1221,7 +1324,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     const blocks = [
       top,
       renderTrendCard(view, dark, data, baseSig),
-      renderModelsCard(view, dark, data, baseSig),
+      renderModelsCard(view, dark, data, baseSig, narrow),
       bottom,
     ];
     return ui.col({ key: "usage-page", w: "full", gap: 16 }, blocks);
@@ -1235,7 +1338,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       detail = "无法读取错误信息";
     }
     const diag =
-      "init=0.0.8 where=" + where +
+      "init=0.1.0 where=" + where +
       " stats=" + (state.stats ? "yes" : "no") +
       " heat=" + (state.heat ? "yes" : "no") +
       " buildTrend=" + typeof fmt.buildTrend +
@@ -1262,11 +1365,19 @@ module.exports = plugin.defineWindow(function (ctx) {
     render: function (view) {
       try {
         state.reducedMotion = view.reducedMotion === true;
+        const narrow = isNarrow();
         const version =
-          "0.0.8|" + changed.Version() + "|" + (view.dark === true ? "d" : "l") + "|" + (view.reducedMotion === true ? "r" : "m");
+          "0.1.0|" +
+          changed.Version() +
+          "|" +
+          (view.dark === true ? "d" : "l") +
+          "|" +
+          (view.reducedMotion === true ? "r" : "m") +
+          "|" +
+          (narrow ? "n" : "w");
         return view.Memo("usage-page", version, function () {
           try {
-            return renderPage(view);
+            return renderPage(view, narrow);
           } catch (e) {
             return renderCrash(e, "renderPage");
           }

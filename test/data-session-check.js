@@ -57,6 +57,12 @@ const request = async function (method, p) {
 };
 
 (async function () {
+  // today stats path starts at local midnight (UTC here: no offset provider injected)
+  assert.strictEqual(
+    data.buildStatsPath("today", now),
+    "/api/experimental/session/stats?tools=none&from=" + Date.UTC(2026, 11, 30),
+    "today stats query uses local midnight"
+  );
   const heat = await data.loadHeatmap(request, { now: now });
   assert.strictEqual(heat.sessions, 3, "active sessions");
   assert.strictEqual(heat.scanned, 3, "scanned sessions");
@@ -67,6 +73,11 @@ const request = async function (method, p) {
   // day tokens still sum assistant messages with tokens only (s2 compaction has no tokens)
   const keys = Object.keys(heat.days);
   assert.ok(keys.length >= 2, "day buckets: " + keys.join(","));
+  assert.strictEqual(heat.hours.length, 24, "24 hourly buckets");
+  const hourSum = heat.hours.reduce(function (s, h) { return s + h.tokens; }, 0);
+  assert.strictEqual(hourSum, heat.days["2026-12-30"].tokens, "hour buckets sum to today's day total");
+  assert.ok(heat.hours[11].tokens > 0, "messages at 11:xx land in hour 11");
+  assert.ok(heat.hours[10].tokens > 0, "messages at 10:50 land in hour 10");
   console.log("data.js session check OK: longestSessionMs =", heat.longestSessionMs / MIN, "min");
 })().catch(function (e) {
   console.error(e);

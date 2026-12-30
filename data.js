@@ -18,9 +18,12 @@ const SESSION_GAP_MS = 60 * 60 * 1000; // 超过 1 小时无消息视为新的�
 
 function buildStatsPath(range, nowMs) {
   const params = ["tools=none"];
-  if (range === "7d" || range === "30d") {
+  const now = nowMs || Date.now();
+  if (range === "today") {
+    params.push("from=" + Math.floor(fmt.startOfDay(now)));
+  } else if (range === "7d" || range === "30d") {
     const days = range === "7d" ? 7 : 30;
-    params.push("from=" + Math.floor(nowMs - days * DAY_MS));
+    params.push("from=" + Math.floor(now - days * DAY_MS));
   }
   return "/api/experimental/session/stats?" + params.join("&");
 }
@@ -129,6 +132,10 @@ async function loadHeatmap(request, options) {
 
   // days: { "YYYY-MM-DD": { tokens, turns, models: { [modelKey]: tokens } } }
   const days = {};
+  // 今日按小时桶（0–23 时），供「今日」趋势图使用；只累计当天消息。
+  const hours = [];
+  for (let h = 0; h < 24; h++) hours.push({ tokens: 0, models: {} });
+  const todayKey = fmt.dayKey(now);
   let scanned = 0;
   let failed = 0;
   let lastError = null;
@@ -144,6 +151,11 @@ async function loadHeatmap(request, options) {
     const ref = m.model || (m.modelID ? { providerID: m.providerID, id: m.modelID } : null);
     const name = ref && (ref.id || ref.providerID) ? modelName(ref) : "unknown";
     day.models[name] = (day.models[name] || 0) + total;
+    if (key === todayKey) {
+      const bucket = hours[fmt.hourOf(created)];
+      bucket.tokens += total;
+      bucket.models[name] = (bucket.models[name] || 0) + total;
+    }
   }
 
   async function worker() {
@@ -183,6 +195,7 @@ async function loadHeatmap(request, options) {
   }
   return {
     days: days,
+    hours: hours,
     sessions: active.length,
     scanned: scanned,
     failed: failed,
