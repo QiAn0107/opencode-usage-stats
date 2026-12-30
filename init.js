@@ -42,6 +42,10 @@ function errorText(e) {
 module.exports = plugin.defineWindow(function (ctx) {
   const Server = ctx.GetService("Server");
   const Layout = ctx.GetService("Layout");
+  let App = null;
+  try {
+    App = ctx.GetService("App");
+  } catch (e) {}
   // 宿主 JS 引擎的 Date 按 UTC 运行；用 System.UtcOffset 把时间戳换算成本地时间再显示/按日分桶。
   try {
     const System = ctx.GetService("System");
@@ -87,6 +91,12 @@ module.exports = plugin.defineWindow(function (ctx) {
     animPending: true,
     animStart: 0,
     reducedMotion: false,
+    hoverModel: "",
+    trendHover: -1,
+    trendPointerX: -1,
+    trendPointerY: -1,
+    trendChartW: 720,
+    heatHover: -1,
   };
 
   // ---------- palettes（主题切换时缓存 ui.hex 对象） ----------
@@ -96,7 +106,9 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (!paletteCache[key]) {
       paletteCache[key] = {
         chart: fmt.chartColors(dark).map(function (c) { return ui.hex(c); }),
+        chartHover: fmt.chartColors(dark).map(function (c) { return ui.hex(fmt.lightenHex(c, 0.16)); }),
         heat: ["surface-2"].concat(fmt.heatColors(dark).map(function (c) { return ui.hex(c); })),
+        heatHover: ["surface-3"].concat(fmt.heatColors(dark).map(function (c) { return ui.hex(fmt.lightenHex(c, 0.16)); })),
       };
     }
     return paletteCache[key];
@@ -163,6 +175,8 @@ module.exports = plugin.defineWindow(function (ctx) {
         state.statsRange = range;
         state.statsAt = Date.now();
         state.statsError = "";
+        state.trendHover = -1;
+        state.hoverModel = "";
         if (range === "all") {
           // "全部" 的汇总同时作为摘要条的 lifetime 数据
           state.lifetime = stats;
@@ -244,15 +258,44 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (force || !state.heat || now - state.heatAt > STALE_MS) refreshHeat(force);
   }
 
+  let routeHooked = false;
+  let usageOpen = false;
+
+  function onRoute(route) {
+    // 宿主 RouteInfo.settingsPage 对插件页通常是 "<pluginId>.<pageId>"（"usage-stats.usage"），也兼容裸 id。
+    const page = route && route.kind === "settings" ? route.settingsPage : "";
+    const open = page === "usage" || page === "usage-stats.usage";
+    if (open) {
+      if (!usageOpen) {
+        usageOpen = true;
+        state.animPending = true; // 每次打开页面都重播折线/环形过渡动画
+        ensureFresh(true);
+      }
+    } else {
+      usageOpen = false;
+    }
+  }
+
+  if (App && App.RouteChanged && typeof App.RouteChanged.Connect === "function") {
+    routeHooked = true;
+    App.RouteChanged.Connect(onRoute);
+    try {
+      if (typeof App.Route === "function") onRoute(App.Route());
+    } catch (e) {}
+  }
+
   function openUsage() {
     Layout.OpenSettings("usage");
-    ensureFresh(false);
+    // 有 App.RouteChanged 时由路由事件强制刷新，避免重复请求
+    if (!routeHooked) ensureFresh(false);
   }
 
   function setRange(next) {
     if (next !== "7d" && next !== "30d" && next !== "all") return;
     if (state.range === next) return;
     state.range = next;
+    state.trendHover = -1;
+    state.hoverModel = "";
     state.animPending = true;
     refreshStats(true);
     if (next !== "all") refreshLifetime(false);
@@ -262,6 +305,18 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (next !== "daily" && next !== "weekly" && next !== "cumulative") return;
     if (state.heatMode === next) return;
     state.heatMode = next;
+    state.heatHover = -1;
+    fire();
+  }
+
+  function setHeatHover(index, entered) {
+    if (entered) {
+      if (state.heatHover === index) return;
+      state.heatHover = index;
+    } else {
+      if (state.heatHover !== index) return;
+      state.heatHover = -1;
+    }
     fire();
   }
 
@@ -395,13 +450,30 @@ module.exports = plugin.defineWindow(function (ctx) {
           w: "full",
           h: 11,
           radius: 3,
-          fill: palette[level],
+          fill: palette.heat[level],
         };
-        if (bordered) cell.border = "border-base";
+        if (bordered) cell.border = mode !== "daily" && state.heatHover === w ? "border-strong" : "border-base";
+        if (mode === "daily" && !c.future) {
+          // 宿主不支持 hover 时 scale 放大，用背景提亮代替原型的 scale(1.14)。
+          cell.hover = palette.heatHover[level];
+          cell.hoverTransition = 0.12;
+        }
         if (help !== undefined) cell.help = help;
         return ui.box(cell);
       });
-      return ui.col({ key: "w" + w, grow: 1, minW: 0, gap: 3 }, cells);
+      if (mode === "daily") return ui.col({ key: "w" + w, grow: 1, minW: 0, gap: 3 }, cells);
+      return ui.col(
+        {
+          key: "w" + w,
+          grow: 1,
+          minW: 0,
+          gap: 3,
+          onHover: function (ev) {
+            setHeatHover(w, !ev || ev.entered !== false);
+          },
+        },
+        cells
+      );
     });
     return ui.row({ key: "heat-grid", w: "full", gap: 2, mt: 14, align: "start" }, cols);
   }
@@ -417,16 +489,20 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function renderHeatCard(dark) {
     const palette = palettes(dark);
+    const heat = state.heat;
+    const grid = state.grid;
+    const headLeft = [ui.text("Token 活动", { key: "title", size: 14, weight: "semibold", color: "text-strong", noWrap: true })];
+    if (state.heatLoading && heat && grid && !state.heatError) {
+      headLeft.push(ui.text("正在更新热力图…", SMALL, { key: "heat-updating", noWrap: true }));
+    }
     const children = [
       ui.row({ key: "head", w: "full", align: "center", justify: "between", gap: 12, mb: 14 }, [
-        ui.text("Token 活动", { key: "title", size: 14, weight: "semibold", color: "text-strong", noWrap: true }),
+        ui.row({ key: "head-left", align: "center", gap: 10, minW: 0, grow: 1 }, headLeft),
         pillTabs(HEAT_MODES, state.heatMode, setHeatMode, "heat-modes"),
       ]),
     ];
-    const heat = state.heat;
-    const grid = state.grid;
     if (heat && grid) {
-      children.push(renderHeatGrid(grid, state.heatMode, palette.heat));
+      children.push(renderHeatGrid(grid, state.heatMode, palette));
       children.push(renderHeatMonths(grid.months));
       if (heat.failed > 0) {
         children.push(
@@ -445,8 +521,6 @@ module.exports = plugin.defineWindow(function (ctx) {
             ui.button({ key: "retry", text: "重试", size: "small", variant: "outline", onPress: retryHeat }),
           ])
         );
-      } else if (state.heatLoading) {
-        children.push(ui.text("正在更新热力图…", SMALL, { key: "heat-updating", mt: 10 }));
       }
     } else if (state.heatError) {
       children.push(
@@ -635,6 +709,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     const BOTTOM = geo.BOTTOM;
 
     const progress = state.reducedMotion ? 1 : Math.max(0, Math.min(1, state.anim));
+    const n = geo.n;
     const shapes = [];
     lineModels.forEach(function (m, idx) {
       const d = curvePath(geo.series[idx], progress, TOP, BOTTOM);
@@ -649,6 +724,23 @@ module.exports = plugin.defineWindow(function (ctx) {
         });
       }
     });
+
+    const hoverIdx = state.trendHover >= 0 && state.trendHover < n ? state.trendHover : -1;
+    if (hoverIdx >= 0 && progress >= 1) {
+      lineModels.forEach(function (m, idx) {
+        if ((pts[hoverIdx].models[m.key] || 0) <= 0) return;
+        const q = geo.series[idx].raw[hoverIdx];
+        if (!q) return;
+        shapes.push({
+          kind: "circle",
+          center: [q.x, q.y],
+          radius: 4,
+          fill: colors[idx],
+          stroke: "surface-1",
+          strokeWidth: 2,
+        });
+      });
+    }
 
     // 静态网格虚线单独一层并 memo，每帧只有曲线 canvas 重建。
     const gridCanvas = view.Memo("trend-grid", baseSig, function () {
@@ -673,42 +765,112 @@ module.exports = plugin.defineWindow(function (ctx) {
       shapes: shapes,
       role: "img",
       label: data.trend.title + "，按模型展示",
+      onPointerMove: function (ev) {
+        if (!ev || n <= 0) return;
+        const nx = typeof ev.nx === "number" ? ev.nx : typeof ev.x === "number" && ev.width > 0 ? ev.x / ev.width : null;
+        if (nx === null) return;
+        const x = nx * W;
+        let idx = n <= 1 ? 0 : Math.round(((x - 20) / (W - 40)) * (n - 1));
+        if (idx < 0) idx = 0;
+        else if (idx > n - 1) idx = n - 1;
+        const px = typeof ev.x === "number" ? ev.x : nx * (ev.width > 0 ? ev.width : state.trendChartW);
+        const py = typeof ev.y === "number" ? ev.y : 0;
+        if (ev.width > 0) state.trendChartW = ev.width;
+        const tinyMove = Math.abs(px - state.trendPointerX) <= 1 && Math.abs(py - state.trendPointerY) <= 1;
+        if (idx === state.trendHover && tinyMove) return;
+        state.trendHover = idx;
+        state.trendPointerX = px;
+        state.trendPointerY = py;
+        fire();
+      },
+      // 注意：ui.canvas 是宿主节点，onHover 会被丢弃；离开清理挂在外层 ui.box 上。
     });
 
-    // ui.box 在宿主里实际是横向容器，叠放必须用 pin 绝对定位。
-    // tooltip 命中层不随动画变化，局部 memo 避免每帧重建。
-    const hitLayer = view.Memo("trend-hits", baseSig, function () {
-      return ui.row(
-        { key: "trend-hits", pin: { left: 0, top: 0, right: 0, bottom: 0 }, gap: 0 },
-        pts.map(function (p, i) {
-          const rows = [];
-          lineModels.forEach(function (m, j) {
-            const v = p.models[m.key] || 0;
-            if (v <= 0) return;
-            rows.push(
-              ui.rich(
-                [
-                  { text: "● ", color: colors[j] },
-                  { text: labels[m.key] + "  ", color: "text-weak" },
-                  { text: fmt.tokens(v), weight: "semibold", mono: true },
-                  { text: " tokens", color: "text-weaker", size: 11 },
-                ],
-                { key: "r" + j, size: 11, noWrap: true }
-              )
-            );
-          });
-          const content = ui.col({ key: "c" + i, gap: 2 }, [
-            ui.text(p.fullLabel + " - " + fmt.tokens(p.total) + " tokens", { key: "t", size: 12, weight: "semibold", noWrap: true }),
-          ].concat(rows));
-          return ui.tooltip({ key: "tip" + i, grow: 1, minW: 0, h: "full", side: "top", gap: 6 }, [
-            ui.box({ key: "hit" + i, w: "full", h: "full" }),
-            content,
-          ]);
-        })
+    // 浮层卡片直接叠在图表内（不包 ui.tooltip：其内部 wrapper 宽度会塌，导致整张图被压成一条线）。
+    const overlay = [];
+    if (hoverIdx >= 0) {
+      const p = pts[hoverIdx];
+      const rows = [];
+      lineModels.forEach(function (m, j) {
+        const v = p.models[m.key] || 0;
+        if (v <= 0) return;
+        rows.push(
+          ui.row({ key: "r" + j, w: "full", align: "center", gap: 6 }, [
+            ui.box({ key: "dot", w: 8, h: 8, radius: 4, fill: colors[j], shrink: false }),
+            ui.text(labels[m.key], {
+              key: "n",
+              size: 11,
+              color: "text-weak",
+              grow: 1,
+              minW: 0,
+              truncate: true,
+              noWrap: true,
+            }),
+            ui.text(fmt.tokens(v), {
+              key: "v",
+              size: 11,
+              weight: "semibold",
+              mono: true,
+              color: "text-base",
+              tabular: true,
+              noWrap: true,
+              shrink: false,
+            }),
+          ])
+        );
+      });
+      const TIP_W = 240;
+      const tipH = 48 + rows.length * 16;
+      const chartW = state.trendChartW > 0 ? state.trendChartW : W;
+      let left = state.trendPointerX + 14;
+      if (left + TIP_W > chartW - 4) left = state.trendPointerX - TIP_W - 14;
+      if (left < 4) left = 4;
+      let top = state.trendPointerY - tipH - 12;
+      if (top < 4) top = state.trendPointerY + 16;
+      if (top + tipH > H - 4) top = Math.max(4, H - tipH - 4);
+      overlay.push(
+        ui.col(
+          {
+            key: "trend-tip",
+            pin: { left: left, top: top },
+            w: TIP_W,
+            gap: 2,
+            pad: 10,
+            radius: 8,
+            fill: "surface-1",
+            border: "border-base",
+            shadow: "floating",
+          },
+          [
+            ui.text(p.fullLabel + " - " + fmt.tokens(p.total) + " tokens", {
+              key: "t",
+              size: 12,
+              weight: "semibold",
+              color: "text-strong",
+              noWrap: true,
+              truncate: true,
+            }),
+          ].concat(rows)
+        )
       );
-    });
-
-    const chart = ui.box({ key: "chart", w: "full", h: H, mt: 6 }, [gridCanvas, canvas, hitLayer]);
+    }
+    const chart = ui.box(
+      {
+        key: "chart",
+        w: "full",
+        h: H,
+        mt: 6,
+        onHover: function (ev) {
+          if (ev && ev.entered === false && state.trendHover >= 0) {
+            state.trendHover = -1;
+            state.trendPointerX = -1;
+            state.trendPointerY = -1;
+            fire();
+          }
+        },
+      },
+      [gridCanvas, canvas].concat(overlay)
+    );
 
     const ticks = fmt.pickAxisTicks(geo.n);
     const axis = view.Memo("trend-axis", baseSig, function () {
@@ -800,15 +962,24 @@ module.exports = plugin.defineWindow(function (ctx) {
       };
     });
 
+    let hoverItem = null;
+    for (let hi = 0; hi < items.length; hi++) {
+      if (items[hi].key === state.hoverModel) {
+        hoverItem = items[hi];
+        break;
+      }
+    }
+
     const progress = state.reducedMotion ? 1 : Math.max(0, Math.min(1, state.anim));
     const shapes = [];
     if (items.length === 1) {
+      const singleStroke = hoverItem === items[0] ? palette.chartHover[0] : items[0].color;
       if (progress >= 1) {
         shapes.push({
           kind: "circle",
           center: [112, 112],
           radius: DONUT_R,
-          stroke: items[0].color,
+          stroke: singleStroke,
           strokeWidth: DONUT_W,
           cap: "butt",
           join: "round",
@@ -822,7 +993,7 @@ module.exports = plugin.defineWindow(function (ctx) {
             radius: DONUT_R,
             startAngle: -Math.PI / 2,
             endAngle: -Math.PI / 2 + sweep,
-            stroke: items[0].color,
+            stroke: singleStroke,
             strokeWidth: DONUT_W,
             cap: "butt",
             join: "round",
@@ -832,7 +1003,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     } else {
       let angle = -Math.PI / 2;
       const totalAngle = Math.PI * 2 * progress;
-      items.forEach(function (m) {
+      items.forEach(function (m, i) {
         const sweep = m.share * totalAngle;
         if (sweep > 0.0008) {
           const gap = Math.min(DONUT_GAP, sweep * 0.3);
@@ -845,7 +1016,7 @@ module.exports = plugin.defineWindow(function (ctx) {
               radius: DONUT_R,
               startAngle: a0,
               endAngle: a1,
-              stroke: m.color,
+              stroke: m === hoverItem && i < palette.chartHover.length ? palette.chartHover[i] : m.color,
               strokeWidth: DONUT_W,
               cap: "butt",
               join: "round",
@@ -856,6 +1027,26 @@ module.exports = plugin.defineWindow(function (ctx) {
       });
     }
 
+    // 按归一化指针位置判断落在哪个扇区（viewBox 224×224）。
+    function donutHit(ev) {
+      if (!ev || typeof ev.nx !== "number" || typeof ev.ny !== "number") return "";
+      const dx = ev.nx * 224 - 112;
+      const dy = ev.ny * 224 - 112;
+      const r = Math.sqrt(dx * dx + dy * dy);
+      if (r < DONUT_R - DONUT_W / 2 || r > DONUT_R + DONUT_W / 2) return "";
+      if (items.length === 1) return items[0].key;
+      let a = Math.atan2(dy, dx);
+      if (a < -Math.PI / 2) a += Math.PI * 2;
+      const totalAngle = Math.PI * 2 * progress;
+      let start = -Math.PI / 2;
+      for (let i = 0; i < items.length; i++) {
+        const sweep = items[i].share * totalAngle;
+        if (sweep > 0.0008 && a >= start && a < start + sweep) return items[i].key;
+        start += sweep;
+      }
+      return "";
+    }
+
     const donutCanvas = ui.canvas({
       key: "donut-canvas",
       w: 224,
@@ -864,17 +1055,50 @@ module.exports = plugin.defineWindow(function (ctx) {
       shapes: shapes,
       role: "img",
       label: "模型用量占比环形图",
+      onPointerMove: function (ev) {
+        const key = donutHit(ev);
+        if (key === state.hoverModel) return;
+        state.hoverModel = key;
+        fire();
+      },
+      onHover: function (ev) {
+        if (ev && ev.entered === false && state.hoverModel) {
+          state.hoverModel = "";
+          fire();
+        }
+      },
     });
     const donutCenter = view.Memo("donut-center", baseSig, function () {
+      // 只覆盖内孔区域（对角半径 < 63），避免挡住环形区域上的 canvas 指针事件。
       return ui.col(
-        { key: "donut-center", pin: { left: 0, top: 0, right: 0, bottom: 0 }, center: true, gap: 0 },
+        { key: "donut-center", pin: { left: 68, top: 68, right: 68, bottom: 68 }, center: true, gap: 0 },
         [
           ui.text(fmt.tokens(total), { key: "v", size: 13, weight: "semibold", color: "text-strong", noWrap: true }),
           ui.text("tokens", { key: "u", size: 11, color: "text-weaker", noWrap: true }),
         ]
       );
     });
-    const donut = ui.box({ key: "donut", w: 224, h: 224 }, [donutCanvas, donutCenter]);
+    const donutBox = ui.box({ key: "donut", w: 224, h: 224 }, [donutCanvas, donutCenter]);
+    const tipProps = { key: "donut-tip", side: "top", gap: 6 };
+    let tipContent;
+    if (hoverItem) {
+      tipProps.open = true;
+      tipContent = ui.col({ key: "tip", gap: 2 }, [
+        ui.text(hoverItem.label, { key: "t", size: 12, weight: "semibold", noWrap: true }),
+        ui.rich(
+          [
+            { text: "● ", color: hoverItem.color },
+            { text: fmt.tokens(hoverItem.tokens) + " tokens  ", color: "text-weak" },
+            { text: fmt.sharePercent(hoverItem.share), color: "text-weaker", mono: true },
+          ],
+          { key: "r", size: 12, noWrap: true }
+        ),
+      ]);
+    } else {
+      tipProps.disabled = true;
+      tipContent = ui.text("", { key: "tip-empty", size: 12 });
+    }
+    const donut = ui.tooltip(tipProps, [donutBox, tipContent]);
 
     // 明细列表不随动画变化，局部 memo 避免每帧重建。
     const listNode = view.Memo("models-list", baseSig, function () {
@@ -915,12 +1139,21 @@ module.exports = plugin.defineWindow(function (ctx) {
     return ui.col(CARD, { key: "models", gap: 0 }, children);
   }
 
-  // ---------- refresh row ----------
-  function renderRefreshRow(busy) {
+  // ---------- header actions（标题右上角：更新于 + 刷新） ----------
+  function renderHeaderActions() {
+    const busy = state.statsLoading || state.heatLoading;
     const label = busy ? "更新中…" : state.statsAt ? "更新于 " + fmt.clock(state.statsAt) : "";
-    return ui.row({ key: "refresh-row", w: "full", align: "center", justify: "end", gap: 12 }, [
+    // 宿主把 header actions 顶对齐到标题行，向下平移一点与描述行/卡片间距更协调。
+    return ui.row({ key: "usage-actions", align: "center", gap: 12, offset: { x: 0, y: 16 } }, [
       ui.text(label, { key: "updated", size: 12, color: "text-weaker", tabular: true, noWrap: true }),
-      ui.button({ key: "refresh", text: "刷新", icon: "refresh", variant: "outline", size: "normal", onPress: retryAll }),
+      ui.button({
+        key: "refresh",
+        text: "刷新",
+        icon: busy ? "usage-stats:refresh-spin" : "refresh",
+        variant: "outline",
+        size: "small",
+        onPress: retryAll,
+      }),
     ]);
   }
 
@@ -960,8 +1193,8 @@ module.exports = plugin.defineWindow(function (ctx) {
     ].join("|");
 
     // 首屏就渲染完整骨架（占位高度与最终一致），避免数据到达后顶部高度突变触发宿主的滚动锚定。
-    // 顶部静态块（摘要、热力图、范围、概览）不随动画变化，整体 memo。
-    const top = view.Memo("usage-top", baseSig, function () {
+    // 顶部静态块（摘要、热力图、范围、概览）不随动画变化，整体 memo；heatHover 只影响热力图列高亮，单独进签名。
+    const top = view.Memo("usage-top", baseSig + "|" + state.heatHover, function () {
       const blocks = [];
       const lifetime = state.lifetime || (state.range === "all" ? state.stats : null);
       blocks.push(renderSummary(lifetime));
@@ -976,17 +1209,14 @@ module.exports = plugin.defineWindow(function (ctx) {
     const data = animData(baseSig);
     // 底部刷新行与范围脚注也不随动画变化。
     const bottom = view.Memo("usage-bottom", baseSig, function () {
-      const tail = [renderRefreshRow(state.statsLoading || state.heatLoading)];
+      let note = "";
       if (state.stats && state.stats.range && state.stats.range.from && state.stats.range.to) {
-        tail.push(
-          ui.text("统计范围 " + fmt.dateTime(state.stats.range.from) + " 至 " + fmt.dateTime(state.stats.range.to), {
-            key: "range-note",
-            size: 12,
-            color: "text-weaker",
-          })
-        );
+        note = "统计范围 " + fmt.dateTime(state.stats.range.from) + " 至 " + fmt.dateTime(state.stats.range.to);
       }
-      return ui.col({ key: "usage-bottom", w: "full", gap: 16 }, tail);
+      if (!note) return ui.box({ key: "usage-bottom", w: "full" });
+      return ui.row({ key: "usage-bottom", w: "full", align: "center" }, [
+        ui.text(note, { key: "range-note", size: 12, color: "text-weaker", noWrap: true, truncate: true }),
+      ]);
     });
     const blocks = [
       top,
@@ -1022,6 +1252,13 @@ module.exports = plugin.defineWindow(function (ctx) {
     title: "用量统计",
     description: "查看本机 Token 消耗、费用与模型分布",
     icon: ICON,
+    renderActions: function () {
+      try {
+        return renderHeaderActions();
+      } catch (e) {
+        return null;
+      }
+    },
     render: function (view) {
       try {
         state.reducedMotion = view.reducedMotion === true;

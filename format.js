@@ -168,6 +168,20 @@ function heatColors(dark) {
   return (dark ? HEAT_COLORS.dark : HEAT_COLORS.light).slice();
 }
 
+// 把 #rrggbb 颜色按 amount（0..1）向白色提亮，用于 hover 高亮。
+function lightenHex(hex, amount) {
+  let h = String(hex || "").replace("#", "");
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return hex;
+  const n = parseInt(h, 16);
+  const k = Math.max(0, Math.min(1, Number(amount) || 0));
+  function chan(v) {
+    const c = Math.round(v + (255 - v) * k);
+    return (c < 16 ? "0" : "") + c.toString(16);
+  }
+  return "#" + chan((n >> 16) & 255) + chan((n >> 8) & 255) + chan(n & 255);
+}
+
 // "provider/id" → "id"；同 id 不同 provider 由 modelLabels 还原为全名。
 function shortModelName(key) {
   if (!key || key === "unknown") return "未知模型";
@@ -465,6 +479,7 @@ module.exports = {
   cacheHitRate: cacheHitRate,
   chartColors: chartColors,
   heatColors: heatColors,
+  lightenHex: lightenHex,
   shortModelName: shortModelName,
   modelLabels: modelLabels,
   heatLevel: heatLevel,

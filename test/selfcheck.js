@@ -138,6 +138,7 @@ async function flush(rounds) {
 }
 
 const server = {
+  statsCalls: 0,
   RequestAsync: async function (method, p) {
     if (server.failStats && p.startsWith("/api/experimental/session/stats")) {
       return { ok: false, status: 500, error: "boom" };
@@ -146,6 +147,7 @@ const server = {
       return { ok: false, status: 500, error: "boom" };
     }
     if (p.startsWith("/api/experimental/session/stats")) {
+      server.statsCalls++;
       const isAll = !/from=/.test(p);
       return { ok: true, json: { data: statsPayload(isAll ? "all" : "7d") } };
     }
@@ -167,11 +169,18 @@ const changedSignal = {
   Version: function () { return version; },
   Fire: function () { version++; },
 };
+const appService = {
+  _route: { kind: "home" },
+  _routeCb: null,
+  RouteChanged: { Connect: function (cb) { appService._routeCb = cb; } },
+  Route: function () { return appService._route; },
+};
 const ctx = {
   GetService: function (name) {
     if (name === "Server") return server;
     if (name === "Layout") return { OpenSettings: function (id) { ctx._opened = id; } };
     if (name === "System") return { UtcOffset: function () { return 28800; } };
+    if (name === "App") return appService;
     throw new Error("unknown service " + name);
   },
   CreateSignal: function () { return changedSignal; },
@@ -191,6 +200,8 @@ assert.strictEqual(fmtLocal.dateTime(Date.UTC(2026, 11, 29, 17, 30)), "2026-12-3
 assert.strictEqual(fmtLocal.startOfDay(Date.UTC(2026, 11, 30, 6, 22)), Date.UTC(2026, 11, 29, 16, 0), "startOfDay local midnight");
 assert.strictEqual(fmtLocal.addDays(fmtLocal.startOfDay(Date.UTC(2026, 11, 30, 6, 22)), 1), Date.UTC(2026, 11, 30, 16, 0), "addDays local");
 assert.strictEqual(fmtLocal.fullDate(Date.UTC(2026, 11, 29, 17, 30)), "2026年12月30日", "fullDate local");
+assert.strictEqual(fmtLocal.lightenHex("#000000", 1), "#ffffff", "lightenHex white");
+assert.strictEqual(fmtLocal.lightenHex("#0b7fff", 0.16), "#3293ff", "lightenHex pads hex channels");
 assert.ok(ctx._page && ctx._page.id === "usage", "settings page registered");
 assert.strictEqual(ctx._page.title, "用量统计");
 assert.ok(ctx._slot && ctx._slot.id === "usage-entry");
@@ -259,13 +270,26 @@ function clickLabel(root, label) {
   assert.ok(allTexts.includes("累计概览"), "range title for default all");
   assert.ok(allTexts.includes("每月 Token 趋势图"), "trend title for all");
   assert.ok(allTexts.includes("模型用量"));
-  assert.ok(allTexts.includes("刷新"));
-  assert.ok(
-    allTexts.some(function (t) { return /^更新于 \d\d:\d\d$/.test(t); }),
-    "updated text: " + allTexts.find(function (t) { return String(t).startsWith("更新于"); })
-  );
   assert.ok(allTexts.includes("claude-sonnet-4-5"), "model legend label");
   assert.ok(!allTexts.includes("其他模型"), "only 2 models, no other");
+  const actionsTree = ctx._page.renderActions(view);
+  const actionTexts = texts(actionsTree);
+  assert.ok(actionTexts.includes("刷新"), "header action has refresh button");
+  assert.ok(
+    actionTexts.some(function (t) { return /^更新于 \d\d:\d\d$/.test(t); }),
+    "header action has updated time: " + actionTexts.join(" | ")
+  );
+  assert.ok(
+    find(actionsTree, function (n) { return n.t === "button" && n.p && n.p.key === "refresh"; }),
+    "refresh button lives in header actions, not the page body"
+  );
+  assert.deepStrictEqual(actionsTree.p.offset, { x: 0, y: 16 }, "header actions sit a bit lower than the title line");
+  assert.ok(!allTexts.includes("刷新"), "page body no longer contains the refresh button");
+  const rangeNote = find(tree, function (n) { return n.t === "text" && n.p && n.p.key === "range-note"; });
+  assert.ok(
+    rangeNote && String(rangeNote.content).startsWith("统计范围 ") && rangeNote.p.truncate === true && rangeNote.p.noWrap === true,
+    "range note stays in the footer and truncates"
+  );
 
   let cells = 0;
   let donutCanvas = null;
@@ -285,24 +309,26 @@ function clickLabel(root, label) {
   assert.ok(trendCanvas && trendCanvas.p.shapes.length === 2 && trendCanvas.p.shapes.every(function (s) { return s.kind === "path"; }), "trend canvas holds only curve paths");
   assert.ok(trendCanvas.p.pin && trendCanvas.p.pin.left === 0, "trend canvas pinned");
   assert.ok(gridCanvas && gridCanvas.p.shapes.length === 4 && gridCanvas.p.shapes.every(function (s) { return s.kind === "line"; }), "trend grid canvas");
-  assert.strictEqual(tooltips, 12, "monthly tooltips " + tooltips);
-  let hitsNode = null;
+  assert.strictEqual(tooltips, 1, "only the donut rich tooltip: " + tooltips);
   let centerNode = null;
   let donutBox = null;
+  let chartNode = null;
   walk(tree, function (n) {
-    if (n.t === "row" && n.p && n.p.key === "trend-hits") hitsNode = n;
     if (n.t === "col" && n.p && n.p.key === "donut-center") centerNode = n;
     if (n.t === "box" && n.p && n.p.key === "donut") donutBox = n;
+    if (n.t === "box" && n.p && n.p.key === "chart") chartNode = n;
   });
-  assert.ok(hitsNode && hitsNode.p.pin && hitsNode.p.pin.left === 0 && hitsNode.p.pin.bottom === 0, "trend hits pinned overlay");
-  assert.ok(centerNode && centerNode.p.pin && centerNode.p.pin.left === 0 && centerNode.p.pin.top === 0, "donut center pinned overlay");
+  assert.ok(chartNode && chartNode.p.w === "full" && chartNode.p.h === 200, "trend chart keeps explicit full width + height");
+  assert.ok(typeof chartNode.p.onHover === "function", "trend chart box clears hover on leave");
+  assert.ok(typeof trendCanvas.p.onPointerMove === "function", "trend canvas owns hover move");
+  assert.ok(!find(tree, function (n) { return n.p && n.p.key === "trend-tip"; }), "no trend tip before hover");
+  assert.ok(centerNode && centerNode.p.pin && centerNode.p.pin.left === 68 && centerNode.p.pin.top === 68, "donut center pinned inside the hole");
   assert.ok(donutBox && donutBox.c.length === 2 && donutBox.c[1] === centerNode, "donut box keeps canvas + pinned center");
 
   const topBefore = find(tree, function (n) { return n.t === "col" && n.p && n.p.key === "usage-top"; });
-  const hitsBefore = find(tree, function (n) { return n.t === "row" && n.p && n.p.key === "trend-hits"; });
   const listBefore = find(tree, function (n) { return n.t === "col" && n.p && n.p.key === "list"; });
   const legendBefore = find(tree, function (n) { return n.t === "row" && n.p && n.p.key === "legend"; });
-  assert.ok(topBefore && hitsBefore && listBefore && legendBefore, "memoized subtrees present");
+  assert.ok(topBefore && listBefore && legendBefore, "memoized subtrees present");
 
   // animation: renderPage scheduled startAnim via task.delay; run it, then watch progress
   await flush();
@@ -315,11 +341,9 @@ function clickLabel(root, label) {
     "only top-level usage-page rebuilt per animation frame, got " + (memoBuilds - buildsBefore)
   );
   const topMid = find(tree, function (n) { return n.t === "col" && n.p && n.p.key === "usage-top"; });
-  const hitsMid = find(tree, function (n) { return n.t === "row" && n.p && n.p.key === "trend-hits"; });
   const listMid = find(tree, function (n) { return n.t === "col" && n.p && n.p.key === "list"; });
   const legendMid = find(tree, function (n) { return n.t === "row" && n.p && n.p.key === "legend"; });
   assert.strictEqual(topMid, topBefore, "usage-top memo reused during animation");
-  assert.strictEqual(hitsMid, hitsBefore, "trend-hits memo reused during animation");
   assert.strictEqual(listMid, listBefore, "models-list memo reused during animation");
   assert.strictEqual(legendMid, legendBefore, "trend-legend memo reused during animation");
   let midCanvas = null;
@@ -337,6 +361,96 @@ function clickLabel(root, label) {
   assert.ok(fullD.length >= midD.length, "curve grows: " + midD.length + " -> " + fullD.length);
   assert.ok(fullD.includes("700.00"), "full path reaches last x: " + fullD.slice(-40));
 
+  // 2b) trend hover: canvas pointer move selects the nearest point, draws dots and opens one tooltip
+  let liveTrend = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p.key === "trend-canvas") liveTrend = n;
+  });
+  assert.strictEqual(typeof liveTrend.p.onPointerMove, "function", "trend canvas has onPointerMove");
+  liveTrend.p.onPointerMove({ nx: 700 / 720, x: 700, y: 20, width: 720, height: 200 }); // rightmost point
+  tree = ctx._page.render(view);
+  let hoveredTrend = null;
+  let openTrendTip = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p.key === "trend-canvas") hoveredTrend = n;
+    if (n.t === "col" && n.p && n.p.key === "trend-tip") openTrendTip = n;
+  });
+  const dots = hoveredTrend.p.shapes.filter(function (s) { return s.kind === "circle"; });
+  assert.strictEqual(dots.length, 2, "trend hover dots for 2 models, got " + dots.length);
+  assert.ok(
+    dots.every(function (d) { return d.stroke === "surface-1" && d.radius === 4 && d.center[0] === 700; }),
+    "trend hover dot style and position"
+  );
+  assert.ok(
+    openTrendTip && openTrendTip.p.pin && typeof openTrendTip.p.pin.left === "number" && typeof openTrendTip.p.pin.top === "number",
+    "trend tip overlay renders at pointer"
+  );
+  assert.strictEqual(openTrendTip.p.shadow, "floating", "trend tip styled as floating card");
+  const nameNode = find(openTrendTip, function (n) { return n.t === "text" && n.content === "claude-sonnet-4-5"; });
+  assert.ok(
+    nameNode && nameNode.p.truncate === true && nameNode.p.grow === 1 && nameNode.p.minW === 0,
+    "model name truncates inside the card"
+  );
+  assert.ok(
+    texts(openTrendTip).some(function (t) { return String(t).includes("claude-sonnet-4-5"); }),
+    "trend tip lists hovered models"
+  );
+  // moving the pointer moves the card and flips it left/above when near edges
+  liveTrend.p.onPointerMove({ nx: 700 / 720, x: 500, y: 100, width: 600, height: 200 });
+  tree = ctx._page.render(view);
+  let movedTip = null;
+  walk(tree, function (n) {
+    if (n.t === "col" && n.p && n.p.key === "trend-tip") movedTip = n;
+  });
+  assert.ok(movedTip, "trend tip stays open after pointer move");
+  assert.strictEqual(movedTip.p.pin.left, 246, "trend tip flips to the left of the pointer near right edge");
+  assert.strictEqual(movedTip.p.pin.top, 8, "trend tip sits above the pointer");
+  let liveChart = null;
+  walk(tree, function (n) {
+    if (n.t === "box" && n.p && n.p.key === "chart") liveChart = n;
+  });
+  liveChart.p.onHover({ entered: false });
+  tree = ctx._page.render(view);
+  let clearedTrend = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p.key === "trend-canvas") clearedTrend = n;
+  });
+  assert.strictEqual(clearedTrend.p.shapes.filter(function (s) { return s.kind === "circle"; }).length, 0, "trend hover dots cleared");
+  assert.ok(!find(tree, function (n) { return n.p && n.p.key === "trend-tip"; }), "trend tip cleared on leave");
+
+  // 2c) donut hover: sector hit test opens tooltip and lightens that arc
+  let liveDonut = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p.key === "donut-canvas") liveDonut = n;
+  });
+  assert.ok(liveDonut && typeof liveDonut.p.onPointerMove === "function", "donut canvas has onPointerMove");
+  liveDonut.p.onPointerMove({ nx: 0.8549, ny: 0.5 }); // 3 o'clock, mid-ring -> first (claude) sector
+  tree = ctx._page.render(view);
+  let donutTip = null;
+  let litDonut = null;
+  walk(tree, function (n) {
+    if (n.t === "tooltip" && n.p && n.p.key === "donut-tip") donutTip = n;
+    if (n.t === "canvas" && n.p.key === "donut-canvas") litDonut = n;
+  });
+  assert.ok(donutTip && donutTip.p.open === true, "donut tooltip open on hover");
+  assert.ok(texts(donutTip).includes("claude-sonnet-4-5"), "donut tooltip names hovered model");
+  assert.ok(
+    donutTip.c[1] && JSON.stringify(donutTip.c[1]).includes("1,580"),
+    "donut tooltip shows model tokens"
+  );
+  const hoverHex = fmtLocal.lightenHex(fmtLocal.chartColors(false)[0], 0.16);
+  assert.strictEqual(litDonut.p.shapes[0].stroke.hex, hoverHex, "hovered arc uses lightened color " + litDonut.p.shapes[0].stroke.hex);
+  liveDonut.p.onHover({ entered: false });
+  tree = ctx._page.render(view);
+  let resetDonut = null;
+  let resetTip = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p.key === "donut-canvas") resetDonut = n;
+    if (n.t === "tooltip" && n.p && n.p.key === "donut-tip") resetTip = n;
+  });
+  assert.ok(resetTip && resetTip.p.disabled === true && !resetTip.p.open, "donut tooltip resets on leave");
+  assert.strictEqual(resetDonut.p.shapes[0].stroke.hex, "#0b7fff", "arc color resets on leave");
+
   // 3) switch range to 7d
   clickLabel(tree, "近 7 日");
   await flush();
@@ -347,7 +461,7 @@ function clickLabel(root, label) {
   walk(tree, function (n) {
     if (n.t === "tooltip") tips++;
   });
-  assert.strictEqual(tips, 7, "7d tooltips " + tips);
+  assert.strictEqual(tips, 1, "7d tooltips (donut only) " + tips);
   await flush();
   await new Promise(function (r) { setTimeout(r, 1200); });
   tree = ctx._page.render(view);
@@ -365,6 +479,25 @@ function clickLabel(root, label) {
     if (n.t === "box" && n.p && n.p.help && n.p.h === 11) helped++;
   });
   assert.ok(helped >= 7 * 40, "weekly help cells " + helped);
+  let weekCol = null;
+  walk(tree, function (n) {
+    if (n.t === "col" && n.p && n.p.key === "w51" && typeof n.p.onHover === "function") weekCol = n;
+  });
+  assert.ok(weekCol, "weekly column has onHover");
+  weekCol.p.onHover({ entered: true });
+  tree = ctx._page.render(view);
+  let strong = 0;
+  walk(tree, function (n) {
+    if (n.t === "box" && n.p && n.p.h === 11 && n.p.border === "border-strong") strong++;
+  });
+  assert.ok(strong > 0, "hovered weekly column highlights cells, got " + strong);
+  weekCol.p.onHover({ entered: false });
+  tree = ctx._page.render(view);
+  strong = 0;
+  walk(tree, function (n) {
+    if (n.t === "box" && n.p && n.p.h === 11 && n.p.border === "border-strong") strong++;
+  });
+  assert.strictEqual(strong, 0, "weekly column highlight cleared");
   clickLabel(tree, "累计");
   tree = ctx._page.render(view);
   helped = 0;
@@ -374,12 +507,66 @@ function clickLabel(root, label) {
   assert.ok(helped >= 7 * 40, "cumulative help cells " + helped);
   clickLabel(tree, "每日");
   tree = ctx._page.render(view);
+  let hoverCells = 0;
+  walk(tree, function (n) {
+    if (n.t === "box" && n.p && n.p.h === 11 && n.p.hover && n.p.hoverTransition === 0.12) hoverCells++;
+  });
+  assert.ok(hoverCells > 350, "daily cells get hover highlight: " + hoverCells);
 
-  // 5) refresh button
-  clickLabel(tree, "刷新");
+  // 5) header refresh button: spinning icon while busy, normal icon when idle
+  let actionsNow = ctx._page.renderActions(view);
+  clickLabel(actionsNow, "刷新");
+  tree = ctx._page.render(view);
+  actionsNow = ctx._page.renderActions(view);
+  const spinBtn = find(actionsNow, function (n) { return n.t === "button" && n.p && n.p.key === "refresh"; });
+  assert.ok(spinBtn && spinBtn.p.icon === "usage-stats:refresh-spin", "refresh icon spins while busy");
+  assert.ok(texts(actionsNow).includes("更新中…"), "header action shows updating while busy");
+  const heatHead = find(tree, function (n) { return n.t === "row" && n.p && n.p.key === "head"; });
+  const updating = find(heatHead, function (n) { return n.t === "text" && n.p && n.p.key === "heat-updating"; });
+  assert.ok(updating && updating.content === "正在更新热力图…", "updating label shows in heat card header");
   await flush();
   tree = ctx._page.render(view);
+  actionsNow = ctx._page.renderActions(view);
+  const idleBtn = find(actionsNow, function (n) { return n.t === "button" && n.p && n.p.key === "refresh"; });
+  assert.ok(idleBtn && idleBtn.p.icon === "refresh", "refresh icon idle after load");
+  assert.ok(!find(tree, function (n) { return n.p && n.p.key === "heat-updating"; }), "updating label cleared after load");
   assert.ok(texts(tree).includes("累计 Token"));
+
+  // 5b) opening the usage settings page via route change forces a refresh each time
+  const callsBeforeOpen = server.statsCalls;
+  appService._routeCb({ kind: "settings", settingsPage: "general" });
+  appService._routeCb({ kind: "settings", settingsPage: "usage-stats.usage" });
+  await flush();
+  assert.ok(server.statsCalls > callsBeforeOpen, "opening usage page refreshes data");
+  const callsAfterOpen = server.statsCalls;
+  tree = ctx._page.render(view);
+  assert.strictEqual(server.statsCalls, callsAfterOpen, "re-render while open does not refresh again");
+  // opening the page replays the transition animation from progress 0
+  await flush();
+  tree = ctx._page.render(view);
+  let restartCanvas = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p.key === "trend-canvas") restartCanvas = n;
+  });
+  const restartPath = restartCanvas.p.shapes.filter(function (s) { return s.kind === "path"; })[0];
+  assert.ok(
+    !restartPath || (restartPath.d.length < fullD.length && !restartPath.d.includes("700.00")),
+    "trend animation restarts from a partial curve on page open"
+  );
+  await new Promise(function (r) { setTimeout(r, 1200); });
+  tree = ctx._page.render(view);
+  restartCanvas = null;
+  walk(tree, function (n) {
+    if (n.t === "canvas" && n.p.key === "trend-canvas") restartCanvas = n;
+  });
+  assert.strictEqual(restartCanvas.p.shapes.length, 2, "trend animation finishes after reopen");
+  appService._routeCb({ kind: "home" });
+  appService._routeCb({ kind: "settings", settingsPage: "usage" });
+  await flush();
+  assert.ok(server.statsCalls > callsAfterOpen, "reopening usage page refreshes again");
+  await flush();
+  await new Promise(function (r) { setTimeout(r, 1200); });
+  tree = ctx._page.render(view);
 
   // 6) sidebar slot
   const slotTree = ctx._slot.render();
@@ -399,7 +586,7 @@ function clickLabel(root, label) {
   // 8) error paths: stats + heat fail, old data kept, retry recovers
   server.failStats = true;
   server.failHeat = true;
-  clickLabel(treeRM, "刷新");
+  clickLabel(ctx._page.renderActions(view), "刷新");
   await flush();
   let errTree = ctx._page.render(view);
   let errTexts = texts(errTree);
