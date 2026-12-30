@@ -1,0 +1,74 @@
+"use strict";
+
+// data.js 假请求测试：最长会话分段、每日统计。
+// 运行：node test/data-session-check.js
+const assert = require("assert");
+const path = require("path");
+const data = require(path.join(path.resolve(__dirname, ".."), "data.js"));
+
+const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+const MIN = 60000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+const sessions = [
+  { id: "s1", time: { created: now - 3 * HOUR, updated: now - 40 * MIN } },
+  { id: "s2", time: { created: now - 5 * HOUR, updated: now - 30 * MIN } },
+  { id: "s3", time: { created: now - 10 * DAY, updated: now - 5 * MIN } },
+];
+
+function msg(created, withTokens) {
+  const m = { time: { created } };
+  if (withTokens) {
+    m.tokens = { input: 10, output: 5, reasoning: 0, cache: { read: 100, write: 0 } };
+    m.model = { providerID: "p", id: "m" };
+  }
+  return m;
+}
+
+// s1: 3 assistant messages, 10 min apart => one 20-minute session
+const s1Assistant = [msg(now - 70 * MIN, true), msg(now - 60 * MIN, true), msg(now - 50 * MIN, true)];
+// s2: assistant at -3h and -1h (2h gap => split), then -50min; compaction at -45min extends second segment to 15 min
+const s2Assistant = [msg(now - 3 * HOUR, true), msg(now - 1 * HOUR, true), msg(now - 50 * MIN, true)];
+const s2Compaction = [msg(now - 45 * MIN, false)];
+// s3: two runs 10 days apart: 30 minutes long (old) and 5 minutes long (today)
+const s3Assistant = [
+  msg(now - 10 * DAY, true),
+  msg(now - 10 * DAY + 30 * MIN, true),
+  msg(now - 15 * MIN, true),
+  msg(now - 10 * MIN, true),
+];
+
+const messagesBySession = {
+  s1: { assistant: s1Assistant, compaction: [] },
+  s2: { assistant: s2Assistant, compaction: s2Compaction },
+  s3: { assistant: s3Assistant, compaction: [] },
+};
+
+const request = async function (method, p) {
+  if (p.startsWith("/api/session?")) return { ok: true, json: { data: sessions, cursor: null } };
+  const m = p.match(/^\/api\/session\/([^/]+)\/message\?type=([a-z]+)/);
+  if (!m) return { ok: false, status: 404, error: "no route" };
+  const type = m[2];
+  const all = (messagesBySession[m[1]] && messagesBySession[m[1]][type]) || [];
+  const sorted = all.slice().sort(function (a, b) { return b.time.created - a.time.created; });
+  if (/cursor=/.test(p)) return { ok: true, json: { data: [], cursor: null } };
+  return { ok: true, json: { data: sorted, cursor: null } };
+};
+
+(async function () {
+  const heat = await data.loadHeatmap(request, { now: now });
+  assert.strictEqual(heat.sessions, 3, "active sessions");
+  assert.strictEqual(heat.scanned, 3, "scanned sessions");
+  assert.strictEqual(heat.failed, 0, "failed sessions");
+  // 30 minutes from s3's first run; NOT 10 days (updated - created) and NOT s2's 2h gap
+  assert.strictEqual(heat.longestSessionMs, 30 * MIN, "longest continuous run = 30 min, got " + heat.longestSessionMs / MIN + " min");
+  // s2's second run: -1h to -45min (compaction counts as activity) = 15 min
+  // day tokens still sum assistant messages with tokens only (s2 compaction has no tokens)
+  const keys = Object.keys(heat.days);
+  assert.ok(keys.length >= 2, "day buckets: " + keys.join(","));
+  console.log("data.js session check OK: longestSessionMs =", heat.longestSessionMs / MIN, "min");
+})().catch(function (e) {
+  console.error(e);
+  process.exit(1);
+});

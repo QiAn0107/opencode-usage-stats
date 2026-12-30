@@ -9,6 +9,7 @@ OpenCode Desktop（Rune）设置页插件「用量统计」。无 `package.json`
 - `format.js` — 格式化、热力图网格、趋势聚合、色板与标签；本地时区偏移通过 `setUtcOffsetProvider` 注入。
 - `preview.html` — ZCode 风格视觉原型，仅供对照，不随插件部署。
 - `icons/stats.svg` — 图标 `usage-stats:stats`。
+- `test/` — 开发自检脚本：`selfcheck.js`（模拟宿主 + 契约校验，默认执行）、`contract-check-lib.js`、`contract-2.7.0.json`、`data-session-check.js`；不随插件部署。
 
 ## 改动后必须同步 + 重载
 
@@ -42,9 +43,8 @@ Desktop 实际加载的是安装副本，不是本目录：
 ## 验证
 
 - 语法：`node --check init.js && node --check data.js && node --check format.js`
-- 临时目录里有三个自检脚本（若已不存在需重建同等检查；在项目目录运行，依赖 cwd 为项目根）：
-  - 模拟宿主自检：`node "C:/Users/QiAn/AppData/Local/Temp/opencode/usage-stats-selfcheck.js"`（mock `@opencode/plugin`、`@opencode/ui`、`ctx`、`server`；覆盖加载/范围/热力图模式/刷新/侧栏/深色/reducedMotion/错误重试/动画 memo）
-  - 契约校验：`USAGE_CONTRACT_CHECK=1 node "C:/Users/QiAn/AppData/Local/Temp/opencode/usage-stats-selfcheck.js"`（需同目录 `usage-contract-check-lib.js` 与 `contract-2.7.0.json`；校验 props 名、枚举、颜色 token、canvas shapes、rich segments、tooltip 子节点数）
-  - 数据层：`node "C:/Users/QiAn/AppData/Local/Temp/opencode/usage-data-session-check.js"`
+- 自检与契约校验脚本在仓库 `test/` 下，任意 cwd 可运行，无需环境变量：
+  - `node test/selfcheck.js` — 模拟宿主（mock `@opencode/plugin`、`@opencode/ui`、`ctx`、`server`；覆盖加载/范围/热力图模式/刷新/侧栏/深色/reducedMotion/错误重试/动画 memo），并在每次创建节点时对照 `test/contract-2.7.0.json` 校验 props 名、枚举、颜色 token、canvas shapes、rich segments、tooltip 子节点数（实现在 `test/contract-check-lib.js`）
+  - `node test/data-session-check.js` — `data.js` 假请求测试（最长会话分段、每日统计）
 - 真实渲染只能由用户在 Desktop Reload 后查看；agent 无法操作 Desktop UI。页面出现通用「设置渲染失败」时优先怀疑 contract 非法枚举/props，而不是 JS 逻辑。
 - 宿主参考源码（本地临时解压，或按 tag 在线查 `anomalyco/opencode` v2.7.0）：`C:\Users\QiAn\AppData\Local\Temp\opencode\opencode-2.7.0\packages\desktop`，含 `crates/opencode-plugin-spec/contract.json`、`crates/opencode-plugin-spec/docs/api.md`、`plugins/opencode.d.ts`、`apps/desktop/src/plugin_host`、`plugins/*.js` 内置插件示例。布局/形状在 `anomalyco/rune` rev `68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd`，JS 引擎在 `anomalyco/psychoscript` rev `8e22e3f360341c831c7483b6fa3589da310fd180`。

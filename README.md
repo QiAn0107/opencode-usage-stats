@@ -42,6 +42,7 @@ Desktop 实际加载的是插件目录里的副本，而不是本仓库目录：
 | `plugin.toml` | 插件清单（id、名称、版本、契约、入口） |
 | `preview.html` | ZCode 风格视觉原型，仅供对照 |
 | `icons/stats.svg` | 插件图标（`usage-stats:stats`） |
+| `test/` | 开发自检与契约校验脚本（不随插件部署） |
 | `AGENTS.md` | 面向开发代理的仓库约定、宿主 UI 坑与验证方式 |
 
 ## 数据口径
@@ -55,26 +56,22 @@ Desktop 实际加载的是插件目录里的副本，而不是本仓库目录：
 
 ## 开发与验证
 
-无构建步骤、无 `package.json`、无测试框架。
+无构建步骤、无 `package.json`、无测试框架；自检脚本在 `test/` 下（不随插件部署，任意目录可运行）。
 
 ```bash
+# 语法检查
 node --check init.js && node --check data.js && node --check format.js
-```
 
-模拟宿主自检与契约校验脚本位于系统临时目录（在仓库根目录运行）：
-
-```bash
-# 模拟宿主：加载/范围切换/热力图模式/刷新/侧栏/深色/reducedMotion/错误重试/动画 memo
-node "C:/Users/QiAn/AppData/Local/Temp/opencode/usage-stats-selfcheck.js"
-
-# 同时对照 Desktop 2.7.0 的 contract.json 校验 props/枚举/颜色 token/canvas shapes
-USAGE_CONTRACT_CHECK=1 node "C:/Users/QiAn/AppData/Local/Temp/opencode/usage-stats-selfcheck.js"
+# 模拟宿主自检 + 契约校验（默认执行）
+# 模拟宿主覆盖：加载/范围切换/热力图模式/刷新/侧栏/深色/reducedMotion/错误重试/动画 memo
+# 契约校验对照 Desktop 2.7.0 的 test/contract-2.7.0.json：props/枚举/颜色 token/canvas shapes/rich segments/tooltip 子节点数
+node test/selfcheck.js
 
 # data.js 假请求测试（最长会话分段、每日统计）
-node "C:/Users/QiAn/AppData/Local/Temp/opencode/usage-data-session-check.js"
+node test/data-session-check.js
 ```
 
-契约校验依赖同目录的 `usage-contract-check-lib.js` 与 `contract-2.7.0.json`。真实渲染只能在 Desktop Reload 后由人查看；开发代理无法直接操作 Desktop UI。
+契约校验实现位于 `test/contract-check-lib.js`，由 `test/selfcheck.js` 每次运行自动执行。真实渲染只能在 Desktop Reload 后由人查看；开发代理无法直接操作 Desktop UI。
 
 ## 限制
 
