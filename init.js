@@ -1,0 +1,1082 @@
+"use strict";
+
+// 用量统计：ZCode 风格的用量设置页。
+// 结构：摘要条 → Token 活动热力图（每日/每周/累计）→ 时间范围 → 范围概览 → 模型趋势折线 → 模型用量环形图 → 刷新。
+// 数据来自当前窗口连接的 OpenCode server（通常是本机）。
+
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+const data = require("./data.js");
+const fmt = require("./format.js");
+
+const STALE_MS = 60000;
+const ANIM_MS = 1000;
+const ANIM_STEP_MS = 16;
+const TOP_MODELS = 6;
+const ICON = "usage-stats:stats";
+
+const RANGES = [
+  { id: "7d", label: "近 7 日" },
+  { id: "30d", label: "近 30 日" },
+  { id: "all", label: "全部" },
+];
+
+const HEAT_MODES = [
+  { id: "daily", label: "每日" },
+  { id: "weekly", label: "每周" },
+  { id: "cumulative", label: "累计" },
+];
+
+const SMALL = Object.freeze({ size: 12, color: "text-weaker" });
+const CARD = Object.freeze({ w: "full", px: 18, py: 16, fill: "surface-1", radius: 12 });
+
+// 环形图：外半径 96、内半径 63、描边 33（与原型一致）；每段之间约 2px 缝隙。
+const DONUT_R = 79.5;
+const DONUT_W = 33;
+const DONUT_GAP = 0.0126;
+
+function errorText(e) {
+  return e && e.message ? e.message : String(e || "未知错误");
+}
+
+module.exports = plugin.defineWindow(function (ctx) {
+  const Server = ctx.GetService("Server");
+  const Layout = ctx.GetService("Layout");
+  // 宿主 JS 引擎的 Date 按 UTC 运行；用 System.UtcOffset 把时间戳换算成本地时间再显示/按日分桶。
+  try {
+    const System = ctx.GetService("System");
+    if (System && typeof System.UtcOffset === "function") {
+      fmt.setUtcOffsetProvider(function (ms) {
+        return System.UtcOffset(ms);
+      });
+    }
+  } catch (e) {}
+  const changed = ctx.CreateSignal();
+
+  let disposed = false;
+  let animTimer = null;
+  ctx.Disposing.Connect(function () {
+    disposed = true;
+    if (animTimer) {
+      clearTimeout(animTimer);
+      animTimer = null;
+    }
+  });
+
+  const state = {
+    range: "all",
+    heatMode: "daily",
+    stats: null,
+    statsRange: "",
+    statsError: "",
+    statsLoading: false,
+    statsAt: 0,
+    statsSeq: 0,
+    lifetime: null,
+    lifetimeError: "",
+    lifetimeLoading: false,
+    lifetimeAt: 0,
+    lifetimeSeq: 0,
+    heat: null,
+    grid: null,
+    heatError: "",
+    heatLoading: false,
+    heatAt: 0,
+    heatSeq: 0,
+    anim: 1,
+    animPending: true,
+    animStart: 0,
+    reducedMotion: false,
+  };
+
+  // ---------- palettes（主题切换时缓存 ui.hex 对象） ----------
+  const paletteCache = { light: null, dark: null };
+  function palettes(dark) {
+    const key = dark ? "dark" : "light";
+    if (!paletteCache[key]) {
+      paletteCache[key] = {
+        chart: fmt.chartColors(dark).map(function (c) { return ui.hex(c); }),
+        heat: ["surface-2"].concat(fmt.heatColors(dark).map(function (c) { return ui.hex(c); })),
+      };
+    }
+    return paletteCache[key];
+  }
+
+  function fire() {
+    if (!disposed) changed.Fire();
+  }
+
+  // ---------- animation ----------
+  function scheduleAnim() {
+    if (disposed || animTimer) return;
+    animTimer = setTimeout(animTick, ANIM_STEP_MS);
+  }
+  function animTick() {
+    animTimer = null;
+    if (disposed) return;
+    const t = Math.min(1, (Date.now() - state.animStart) / ANIM_MS);
+    state.anim = 1 - Math.pow(1 - t, 3);
+    fire();
+    if (t < 1) scheduleAnim();
+  }
+  function startAnim() {
+    if (disposed) return;
+    if (animTimer) {
+      clearTimeout(animTimer);
+      animTimer = null;
+    }
+    if (state.reducedMotion) {
+      state.anim = 1;
+      fire();
+      return;
+    }
+    state.anim = 0;
+    state.animStart = Date.now();
+    fire();
+    scheduleAnim();
+  }
+
+  // ---------- requests ----------
+  function request(method, path) {
+    return Server.RequestAsync(method, path);
+  }
+
+  function refreshStats(force) {
+    if (disposed) return;
+    if (state.statsLoading && !force) return;
+    const seq = ++state.statsSeq;
+    const range = state.range;
+    state.statsLoading = true;
+    state.statsError = "";
+    fire();
+    task.spawn(async function () {
+      let stats = null;
+      let failure = "";
+      try {
+        stats = await data.loadStats(request, range, Date.now());
+      } catch (e) {
+        failure = errorText(e);
+      }
+      if (disposed || seq !== state.statsSeq) return;
+      if (stats) {
+        state.stats = stats;
+        state.statsRange = range;
+        state.statsAt = Date.now();
+        state.statsError = "";
+        if (range === "all") {
+          // "全部" 的汇总同时作为摘要条的 lifetime 数据
+          state.lifetime = stats;
+          state.lifetimeAt = Date.now();
+          state.lifetimeError = "";
+        }
+      } else {
+        state.statsError = failure || "加载失败";
+      }
+      state.statsLoading = false;
+      fire();
+    });
+  }
+
+  function refreshLifetime(force) {
+    if (disposed) return;
+    if (state.range === "all") return; // 当前 stats 即 all，会顺带写入 lifetime
+    if (state.lifetimeLoading && !force) return;
+    if (!force && state.lifetime && Date.now() - state.lifetimeAt <= STALE_MS) return;
+    const seq = ++state.lifetimeSeq;
+    state.lifetimeLoading = true;
+    state.lifetimeError = "";
+    task.spawn(async function () {
+      let stats = null;
+      let failure = "";
+      try {
+        stats = await data.loadStats(request, "all", Date.now());
+      } catch (e) {
+        failure = errorText(e);
+      }
+      if (disposed || seq !== state.lifetimeSeq) return;
+      if (stats) {
+        state.lifetime = stats;
+        state.lifetimeAt = Date.now();
+        state.lifetimeError = "";
+      } else {
+        state.lifetimeError = failure || "加载失败";
+      }
+      state.lifetimeLoading = false;
+      fire();
+    });
+  }
+
+  function refreshHeat(force) {
+    if (disposed) return;
+    if (state.heatLoading) return;
+    if (!force && state.heat && Date.now() - state.heatAt <= STALE_MS) return;
+    const seq = ++state.heatSeq;
+    state.heatLoading = true;
+    state.heatError = "";
+    fire();
+    task.spawn(async function () {
+      let heat = null;
+      let failure = "";
+      try {
+        heat = await data.loadHeatmap(request, { now: Date.now() });
+      } catch (e) {
+        failure = errorText(e);
+      }
+      if (disposed || seq !== state.heatSeq) return;
+      if (heat) {
+        state.heat = heat;
+        state.heatAt = Date.now();
+        state.heatError = "";
+        state.grid = fmt.buildActivityGrid(Date.now(), heat.days);
+      } else {
+        state.heatError = failure || "加载失败";
+      }
+      state.heatLoading = false;
+      fire();
+    });
+  }
+
+  function ensureFresh(force) {
+    if (disposed) return;
+    const now = Date.now();
+    if (force || !state.stats || now - state.statsAt > STALE_MS) refreshStats(force);
+    if (state.range !== "all" && (force || !state.lifetime || now - state.lifetimeAt > STALE_MS)) refreshLifetime(force);
+    if (force || !state.heat || now - state.heatAt > STALE_MS) refreshHeat(force);
+  }
+
+  function openUsage() {
+    Layout.OpenSettings("usage");
+    ensureFresh(false);
+  }
+
+  function setRange(next) {
+    if (next !== "7d" && next !== "30d" && next !== "all") return;
+    if (state.range === next) return;
+    state.range = next;
+    state.animPending = true;
+    refreshStats(true);
+    if (next !== "all") refreshLifetime(false);
+  }
+
+  function setHeatMode(next) {
+    if (next !== "daily" && next !== "weekly" && next !== "cumulative") return;
+    if (state.heatMode === next) return;
+    state.heatMode = next;
+    fire();
+  }
+
+  function retryAll() {
+    state.animPending = true;
+    ensureFresh(true);
+  }
+
+  function retryHeat() {
+    refreshHeat(true);
+  }
+
+  Server.Connected.Connect(function () {
+    ensureFresh(false);
+  });
+
+  // ---------- shared UI ----------
+  function pillTabs(items, current, onPick, key) {
+    return ui.row(
+      { key: key, align: "center", gap: 0, pad: 2, radius: 999, fill: "surface-2", shrink: false },
+      items.map(function (it) {
+        const active = it.id === current;
+        const box = {
+          key: it.id,
+          px: 10,
+          py: 3,
+          radius: 999,
+          cursor: "pointer",
+          focusable: true,
+          role: "button",
+          label: it.label,
+          onPress: function () {
+            onPick(it.id);
+          },
+        };
+        if (active) {
+          box.fill = "bg-base";
+          box.border = "border-weak";
+        } else {
+          box.hover = "surface-hover";
+        }
+        return ui.box(
+          box,
+          [
+            ui.text(it.label, {
+              key: "t",
+              size: 12,
+              weight: active ? "semibold" : "medium",
+              color: active ? "text-strong" : "text-weak",
+              noWrap: true,
+            }),
+          ]
+        );
+      })
+    );
+  }
+
+  function renderError(message, retry, key) {
+    return ui.row(
+      { key: key, w: "full", align: "center", gap: 10, pad: 12, radius: 12, fill: "status-danger-bg", wrap: true },
+      [
+        ui.text("加载失败：" + message, { key: "msg", size: 13, color: "status-danger", wrap: true, grow: 1 }),
+        ui.button({ key: "retry", text: "重试", size: "small", variant: "outline", onPress: retry }),
+      ]
+    );
+  }
+
+  // ---------- summary strip（lifetime，固定不随范围变化） ----------
+  function renderSummary(lifetime) {
+    const grid = state.grid;
+    const heat = state.heat;
+    const items = [
+      ["累计 Token", lifetime ? fmt.tokens(fmt.totalTokens(lifetime.tokens)) : "—"],
+      ["峰值 Token", grid ? fmt.tokens(grid.maxDaily) : "—"],
+      ["最长会话", heat && grid && heat.longestSessionMs > 0 ? fmt.durationText(heat.longestSessionMs) : "—"],
+      ["当前连续", lifetime ? fmt.int(lifetime.streak) + " 天" : "—"],
+      ["最长连续", grid ? fmt.int(grid.longestStreak) + " 天" : "—"],
+    ];
+    const children = [];
+    items.forEach(function (pair, i) {
+      if (i > 0) children.push(ui.box({ key: "sep" + i, w: 1, h: 28, fill: "border-weak", shrink: false }));
+      children.push(
+        ui.col({ key: "s" + i, grow: 1, minW: 0, center: true, gap: 2, py: 10, px: 6 }, [
+          ui.text(pair[1], { key: "v", size: 20, weight: "semibold", tabular: true, color: "text-strong", noWrap: true }),
+          ui.text(pair[0], { key: "l", size: 12, color: "text-weak", noWrap: true }),
+        ])
+      );
+    });
+    return ui.row({ key: "summary", w: "full", align: "center", py: 4, minH: 62, fill: "surface-1", radius: 12 }, children);
+  }
+
+  // ---------- token activity heatmap ----------
+  function renderHeatGrid(grid, mode, palette) {
+    const cols = grid.weeks.map(function (week, w) {
+      let colInfo = null;
+      if (mode !== "daily") {
+        const value = mode === "weekly" ? grid.weeklyTokens[w] : grid.cumTokens[w];
+        const max = mode === "weekly" ? grid.maxWeekly : grid.maxCum;
+        let last = week[6];
+        for (let k = 6; k >= 0; k--) {
+          if (!week[k].future) {
+            last = week[k];
+            break;
+          }
+        }
+        const turns = mode === "weekly" ? grid.weeklyTurns[w] : grid.cumTurns[w];
+        const help =
+          mode === "weekly"
+            ? fmt.monthDay(week[0].dateMs) + " - " + fmt.monthDay(last.dateMs) + " · " + fmt.tokens(value) + " tokens · " + fmt.int(turns) + " 轮消息"
+            : "截至 " + fmt.fullDate(last.dateMs) + " · 累计 " + fmt.tokens(value) + " tokens · " + fmt.int(turns) + " 轮消息";
+        colInfo = { level: fmt.heatLevel(value, max), fill: fmt.heatFill(value, max), help: help };
+      }
+      const cells = week.map(function (c, r) {
+        let level = 0;
+        let bordered = false;
+        let help;
+        if (mode === "daily") {
+          level = fmt.heatLevel(c.tokens, grid.maxDaily);
+          bordered = c.tokens > 0;
+          help = c.future
+            ? undefined
+            : fmt.fullDate(c.dateMs) + " · " + fmt.tokens(c.tokens) + " tokens · " + fmt.int(c.turns) + " 轮消息";
+        } else {
+          const filled = colInfo.fill > 0 && r >= 7 - colInfo.fill;
+          level = filled ? colInfo.level : 0;
+          bordered = filled;
+          help = colInfo.help;
+        }
+        const cell = {
+          key: c.key,
+          w: "full",
+          h: 11,
+          radius: 3,
+          fill: palette[level],
+        };
+        if (bordered) cell.border = "border-base";
+        if (help !== undefined) cell.help = help;
+        return ui.box(cell);
+      });
+      return ui.col({ key: "w" + w, grow: 1, minW: 0, gap: 3 }, cells);
+    });
+    return ui.row({ key: "heat-grid", w: "full", gap: 2, mt: 14, align: "start" }, cols);
+  }
+
+  function renderHeatMonths(months) {
+    return ui.row(
+      { key: "heat-months", w: "full", gap: 2, mt: 10, align: "center" },
+      months.map(function (m, i) {
+        return ui.text(m.text, { key: "m" + i, grow: m.span, size: 11, color: "text-weaker", noWrap: true });
+      })
+    );
+  }
+
+  function renderHeatCard(dark) {
+    const palette = palettes(dark);
+    const children = [
+      ui.row({ key: "head", w: "full", align: "center", justify: "between", gap: 12, mb: 14 }, [
+        ui.text("Token 活动", { key: "title", size: 14, weight: "semibold", color: "text-strong", noWrap: true }),
+        pillTabs(HEAT_MODES, state.heatMode, setHeatMode, "heat-modes"),
+      ]),
+    ];
+    const heat = state.heat;
+    const grid = state.grid;
+    if (heat && grid) {
+      children.push(renderHeatGrid(grid, state.heatMode, palette.heat));
+      children.push(renderHeatMonths(grid.months));
+      if (heat.failed > 0) {
+        children.push(
+          ui.text("有 " + heat.failed + " 个会话读取失败，热力图可能不完整", {
+            key: "heat-warn",
+            size: 12,
+            color: "status-warning",
+            mt: 8,
+          })
+        );
+      }
+      if (state.heatError) {
+        children.push(
+          ui.row({ key: "heat-err", w: "full", align: "center", gap: 8, wrap: true, mt: 10 }, [
+            ui.text("热力图刷新失败：" + state.heatError, { key: "msg", size: 12, color: "status-danger", wrap: true, grow: 1 }),
+            ui.button({ key: "retry", text: "重试", size: "small", variant: "outline", onPress: retryHeat }),
+          ])
+        );
+      } else if (state.heatLoading) {
+        children.push(ui.text("正在更新热力图…", SMALL, { key: "heat-updating", mt: 10 }));
+      }
+    } else if (state.heatError) {
+      children.push(
+        ui.row({ key: "heat-err", w: "full", align: "center", gap: 8, wrap: true, py: 8 }, [
+          ui.text("热力图加载失败：" + state.heatError, { key: "msg", size: 12, color: "status-danger", wrap: true, grow: 1 }),
+          ui.button({ key: "retry", text: "重试", size: "small", variant: "outline", onPress: retryHeat }),
+        ])
+      );
+    } else {
+      children.push(
+        ui.row({ key: "heat-loading", align: "center", gap: 8, py: 14 }, [
+          ui.loader({ key: "spinner", size: 14 }),
+          ui.text("正在按天统计最近一年的 Token…", SMALL, { key: "t" }),
+        ])
+      );
+    }
+    // 卡片从首帧起保持与最终内容接近的高度，避免数据到达后上方高度变化触发宿主滚动锚定。
+    return ui.col(CARD, { key: "heat", gap: 0, minH: 208 }, children);
+  }
+
+  // ---------- range row + range overview ----------
+  function renderRangeRow() {
+    return ui.row({ key: "range-row", w: "full", align: "center", justify: "between", gap: 12, wrap: true }, [
+      ui.text("时间范围", { key: "t", size: 14, weight: "semibold", color: "text-strong", noWrap: true }),
+      pillTabs(RANGES, state.range, setRange, "ranges"),
+    ]);
+  }
+
+  function rangeTitle(range) {
+    if (range === "7d") return "近 7 日概览";
+    if (range === "30d") return "近 30 日概览";
+    return "累计概览";
+  }
+
+  function renderRangeOverview(stats) {
+    const items = stats
+      ? [
+          ["Token", fmt.tokens(fmt.totalTokens(stats.tokens))],
+          ["费用", fmt.money(stats.cost)],
+          ["缓存命中率", fmt.percentValue(fmt.cacheHitRate(stats.tokens))],
+          ["会话", fmt.int(stats.sessions)],
+          ["请求", fmt.int(stats.prompts)],
+          ["步数", fmt.int(stats.steps)],
+        ]
+      : [
+          ["Token", "—"],
+          ["费用", "—"],
+          ["缓存命中率", "—"],
+          ["会话", "—"],
+          ["请求", "—"],
+          ["步数", "—"],
+        ];
+    const children = [];
+    items.forEach(function (pair, i) {
+      if (i > 0) children.push(ui.box({ key: "sep" + i, w: 1, h: 28, fill: "border-weak", shrink: false }));
+      children.push(
+        ui.col({ key: "s" + i, grow: 1, minW: 0, center: true, gap: 2, py: 6, px: 4 }, [
+          ui.text(pair[1], { key: "v", size: 16, weight: "semibold", tabular: true, color: "text-strong", noWrap: true }),
+          ui.text(pair[0], { key: "l", size: 12, color: "text-weak", noWrap: true }),
+        ])
+      );
+    });
+    return ui.col(CARD, { key: "overview", gap: 10 }, [
+      ui.text(rangeTitle(state.statsRange || state.range), { key: "title", size: 14, weight: "semibold", color: "text-strong", noWrap: true }),
+      ui.row({ key: "stats", w: "full", align: "center" }, children),
+    ]);
+  }
+
+  // ---------- animation data cache ----------
+  // 趋势/模型聚合与曲线几何只依赖非动画状态；动画每帧复用，避免重复遍历每日数据与重复 toFixed。
+  const dataCache = { sig: "", trend: null, ranked: null, lineModels: [], labels: {}, geo: null };
+
+  function animData(baseSig) {
+    if (dataCache.sig === baseSig) return dataCache;
+    const ready = !!(state.heat && state.grid);
+    const trend = ready ? fmt.buildTrend(state.range, Date.now(), state.heat.days) : null;
+    const ranked = trend ? fmt.rankModels(trend.points, TOP_MODELS) : [];
+    const lineModels = ranked.filter(function (m) { return !m.other; });
+    const labels = fmt.modelLabels(lineModels.map(function (m) { return m.key; }));
+    let geo = null;
+    if (trend && lineModels.length > 0) {
+      const pts = trend.points;
+      const n = pts.length;
+      const W = 720;
+      const H = 200;
+      const TOP = 8;
+      const BOTTOM = 188;
+      const xs = [];
+      for (let i = 0; i < n; i++) xs.push(n <= 1 ? W / 2 : 20 + (i / (n - 1)) * (W - 40));
+      let maxVal = 0;
+      lineModels.forEach(function (m) {
+        for (let i = 0; i < n; i++) {
+          const v = pts[i].models[m.key] || 0;
+          if (v > maxVal) maxVal = v;
+        }
+      });
+      if (!(maxVal > 0)) maxVal = 1;
+      const series = lineModels.map(function (m) {
+        const raw = [];
+        for (let i = 0; i < n; i++) {
+          const v = pts[i].models[m.key] || 0;
+          raw.push({ x: xs[i], y: TOP + (1 - v / maxVal) * (BOTTOM - TOP) });
+        }
+        // 预计算整条曲线：每段 C 字符串与逐点前缀，动画每帧只重算截断处的 1~2 段。
+        const coords = raw.map(function (p) { return p.x.toFixed(2) + " " + p.y.toFixed(2); });
+        const segs = [];
+        const prefix = ["M" + coords[0]];
+        for (let k = 0; k < raw.length - 1; k++) {
+          const q0 = raw[k - 1] || raw[k];
+          const q1 = raw[k];
+          const q2 = raw[k + 1];
+          const q3 = raw[k + 2] || q2;
+          const c1x = q1.x + (q2.x - q0.x) / 6;
+          const c1y = clampY(q1.y + (q2.y - q0.y) / 6, TOP, BOTTOM);
+          const c2x = q2.x - (q3.x - q1.x) / 6;
+          const c2y = clampY(q2.y - (q3.y - q1.y) / 6, TOP, BOTTOM);
+          segs.push(" C" + c1x.toFixed(2) + " " + c1y.toFixed(2) + " " + c2x.toFixed(2) + " " + c2y.toFixed(2) + " " + q2.x.toFixed(2) + " " + q2.y.toFixed(2));
+          prefix.push(prefix[k] + segs[k]);
+        }
+        return { raw: raw, coords: coords, prefix: prefix, full: raw.length >= 2 ? prefix[raw.length - 1] : "" };
+      });
+      geo = { n: n, W: W, H: H, TOP: TOP, BOTTOM: BOTTOM, series: series };
+    }
+    dataCache.sig = baseSig;
+    dataCache.trend = trend;
+    dataCache.ranked = ranked;
+    dataCache.lineModels = lineModels;
+    dataCache.labels = labels;
+    dataCache.geo = geo;
+    return dataCache;
+  }
+
+  function clampY(v, lo, hi) {
+    return Math.min(hi, Math.max(lo, v));
+  }
+
+  // 按 progress 截取预计算曲线，输出与 smoothPath(trimCurve(raw, progress)) 一致的 path。
+  function curvePath(curve, progress, top, bottom) {
+    const raw = curve.raw;
+    const n = raw.length;
+    if (n < 2) return "";
+    const p = Math.max(0, Math.min(1, progress));
+    if (p <= 0) return "";
+    if (p >= 1) return curve.full;
+    const segs = n - 1;
+    const exact = p * segs;
+    const idx = Math.min(segs - 1, Math.floor(exact));
+    const frac = exact - idx;
+    if (frac <= 1e-6) return idx > 0 ? curve.prefix[idx] : "";
+    const a = raw[idx];
+    const b = raw[idx + 1];
+    const qx = a.x + (b.x - a.x) * frac;
+    const qy = a.y + (b.y - a.y) * frac;
+    let d = idx > 0 ? curve.prefix[idx - 1] : "M" + curve.coords[0];
+    if (idx >= 1) {
+      // 段 idx-1：下一控制点依赖截断点
+      const a0 = raw[idx - 2] || raw[idx - 1];
+      const a1 = raw[idx - 1];
+      const a2 = raw[idx];
+      const c1x = a1.x + (a2.x - a0.x) / 6;
+      const c1y = clampY(a1.y + (a2.y - a0.y) / 6, top, bottom);
+      const c2x = a2.x - (qx - a1.x) / 6;
+      const c2y = clampY(a2.y - (qy - a1.y) / 6, top, bottom);
+      d += " C" + c1x.toFixed(2) + " " + c1y.toFixed(2) + " " + c2x.toFixed(2) + " " + c2y.toFixed(2) + " " + a2.x.toFixed(2) + " " + a2.y.toFixed(2);
+    }
+    // 最后一段：从 raw[idx] 到截断点
+    const b0 = raw[idx - 1] || raw[idx];
+    const b1 = raw[idx];
+    const c1x2 = b1.x + (qx - b0.x) / 6;
+    const c1y2 = clampY(b1.y + (qy - b0.y) / 6, top, bottom);
+    const c2x2 = qx - (qx - b1.x) / 6;
+    const c2y2 = clampY(qy - (qy - b1.y) / 6, top, bottom);
+    d += " C" + c1x2.toFixed(2) + " " + c1y2.toFixed(2) + " " + c2x2.toFixed(2) + " " + c2y2.toFixed(2) + " " + qx.toFixed(2) + " " + qy.toFixed(2);
+    return d;
+  }
+
+  // ---------- trend chart ----------
+  function renderTrendChart(view, data, colors, baseSig) {
+    const geo = data.geo;
+    const pts = data.trend.points;
+    const lineModels = data.lineModels;
+    const labels = data.labels;
+    const W = geo.W;
+    const H = geo.H;
+    const TOP = geo.TOP;
+    const BOTTOM = geo.BOTTOM;
+
+    const progress = state.reducedMotion ? 1 : Math.max(0, Math.min(1, state.anim));
+    const shapes = [];
+    lineModels.forEach(function (m, idx) {
+      const d = curvePath(geo.series[idx], progress, TOP, BOTTOM);
+      if (d) {
+        shapes.push({
+          kind: "path",
+          d: d,
+          stroke: colors[idx],
+          strokeWidth: 2,
+          join: "round",
+          cap: "round",
+        });
+      }
+    });
+
+    // 静态网格虚线单独一层并 memo，每帧只有曲线 canvas 重建。
+    const gridCanvas = view.Memo("trend-grid", baseSig, function () {
+      const gridShapes = [];
+      for (let g = 0; g < 4; g++) {
+        const gy = TOP + ((BOTTOM - TOP) * g) / 3;
+        gridShapes.push({ kind: "line", from: [0, gy], to: [W, gy], color: "border-weak", width: 1, dash: [3, 3] });
+      }
+      return ui.canvas({
+        key: "trend-grid-canvas",
+        pin: { left: 0, top: 0, right: 0, bottom: 0 },
+        viewBox: [W, H],
+        shapes: gridShapes,
+        role: "img",
+        label: "趋势图网格",
+      });
+    });
+    const canvas = ui.canvas({
+      key: "trend-canvas",
+      pin: { left: 0, top: 0, right: 0, bottom: 0 },
+      viewBox: [W, H],
+      shapes: shapes,
+      role: "img",
+      label: data.trend.title + "，按模型展示",
+    });
+
+    // ui.box 在宿主里实际是横向容器，叠放必须用 pin 绝对定位。
+    // tooltip 命中层不随动画变化，局部 memo 避免每帧重建。
+    const hitLayer = view.Memo("trend-hits", baseSig, function () {
+      return ui.row(
+        { key: "trend-hits", pin: { left: 0, top: 0, right: 0, bottom: 0 }, gap: 0 },
+        pts.map(function (p, i) {
+          const rows = [];
+          lineModels.forEach(function (m, j) {
+            const v = p.models[m.key] || 0;
+            if (v <= 0) return;
+            rows.push(
+              ui.rich(
+                [
+                  { text: "● ", color: colors[j] },
+                  { text: labels[m.key] + "  ", color: "text-weak" },
+                  { text: fmt.tokens(v), weight: "semibold", mono: true },
+                  { text: " tokens", color: "text-weaker", size: 11 },
+                ],
+                { key: "r" + j, size: 11, noWrap: true }
+              )
+            );
+          });
+          const content = ui.col({ key: "c" + i, gap: 2 }, [
+            ui.text(p.fullLabel + " - " + fmt.tokens(p.total) + " tokens", { key: "t", size: 12, weight: "semibold", noWrap: true }),
+          ].concat(rows));
+          return ui.tooltip({ key: "tip" + i, grow: 1, minW: 0, h: "full", side: "top", gap: 6 }, [
+            ui.box({ key: "hit" + i, w: "full", h: "full" }),
+            content,
+          ]);
+        })
+      );
+    });
+
+    const chart = ui.box({ key: "chart", w: "full", h: H, mt: 6 }, [gridCanvas, canvas, hitLayer]);
+
+    const ticks = fmt.pickAxisTicks(geo.n);
+    const axis = view.Memo("trend-axis", baseSig, function () {
+      return ui.row(
+        { key: "axis", w: "full", justify: "between", align: "center", mt: 6 },
+        ticks.map(function (idx) {
+          return ui.text(pts[idx].label, { key: "a" + idx, size: 11, color: "text-weaker", noWrap: true });
+        })
+      );
+    });
+
+    return [chart, axis];
+  }
+
+  function trendPlaceholder() {
+    if (state.heatLoading) return "正在按天统计最近一年的 Token…";
+    if (state.heatError) return "热力图数据不可用，暂时无法显示趋势";
+    return "暂无趋势数据";
+  }
+
+  function renderTrendCard(view, dark, data, baseSig) {
+    const palette = palettes(dark);
+    const trend = data.trend;
+    const children = [
+      view.Memo("trend-title", baseSig, function () {
+        return ui.text(trend ? trend.title : "Token 趋势图", { key: "title", size: 14, weight: "semibold", color: "text-strong", noWrap: true });
+      }),
+    ];
+    if (!trend) {
+      children.push(ui.text(trendPlaceholder(), SMALL, { key: "wait", mt: 12 }));
+      return ui.col(CARD, { key: "trend", gap: 0 }, children);
+    }
+    const lineModels = data.lineModels;
+    if (lineModels.length === 0) {
+      children.push(ui.text("暂无模型用量记录", SMALL, { key: "empty", mt: 12 }));
+      return ui.col(CARD, { key: "trend", gap: 0 }, children);
+    }
+    const labels = data.labels;
+    const colors = palette.chart;
+
+    children.push(
+      view.Memo("trend-legend", baseSig, function () {
+        return ui.row(
+          { key: "legend", w: "full", gap: 16, wrap: true, align: "center", mt: 12 },
+          lineModels.map(function (m, i) {
+            return ui.row({ key: "lg" + i, gap: 6, align: "center" }, [
+              ui.box({ key: "c", w: 10, h: 10, radius: 2, fill: colors[i] }),
+              ui.text(labels[m.key], { key: "t", size: 12, color: "text-weak", noWrap: true }),
+            ]);
+          })
+        );
+      })
+    );
+    const parts = renderTrendChart(view, data, colors, baseSig);
+    children.push(parts[0]);
+    children.push(parts[1]);
+    return ui.col(CARD, { key: "trend", gap: 0 }, children);
+  }
+
+  // ---------- model usage（环形图 + 明细） ----------
+  function renderModelsCard(view, dark, data, baseSig) {
+    const palette = palettes(dark);
+    const trend = data.trend;
+    const ranked = data.ranked;
+    const children = [
+      view.Memo("models-title", baseSig, function () {
+        return ui.text("模型用量", { key: "title", size: 14, weight: "semibold", color: "text-strong", noWrap: true });
+      }),
+    ];
+    if (!trend) {
+      children.push(ui.text(trendPlaceholder(), SMALL, { key: "wait", mt: 12 }));
+      return ui.col(CARD, { key: "models", gap: 0 }, children);
+    }
+    if (ranked.length === 0) {
+      children.push(ui.text("暂无模型用量记录", SMALL, { key: "empty", mt: 12 }));
+      return ui.col(CARD, { key: "models", gap: 0 }, children);
+    }
+
+    const colors = palette.chart;
+    const labels = data.labels;
+    const total = ranked.reduce(function (sum, m) { return sum + m.tokens; }, 0);
+    const items = ranked.map(function (m, i) {
+      return {
+        key: m.key,
+        label: m.other ? "其他模型" : labels[m.key],
+        color: m.other ? "text-weaker" : colors[i],
+        tokens: m.tokens,
+        share: m.share,
+      };
+    });
+
+    const progress = state.reducedMotion ? 1 : Math.max(0, Math.min(1, state.anim));
+    const shapes = [];
+    if (items.length === 1) {
+      if (progress >= 1) {
+        shapes.push({
+          kind: "circle",
+          center: [112, 112],
+          radius: DONUT_R,
+          stroke: items[0].color,
+          strokeWidth: DONUT_W,
+          cap: "butt",
+          join: "round",
+        });
+      } else {
+        const sweep = Math.PI * 2 * progress;
+        if (sweep > 0.001) {
+          shapes.push({
+            kind: "arc",
+            center: [112, 112],
+            radius: DONUT_R,
+            startAngle: -Math.PI / 2,
+            endAngle: -Math.PI / 2 + sweep,
+            stroke: items[0].color,
+            strokeWidth: DONUT_W,
+            cap: "butt",
+            join: "round",
+          });
+        }
+      }
+    } else {
+      let angle = -Math.PI / 2;
+      const totalAngle = Math.PI * 2 * progress;
+      items.forEach(function (m) {
+        const sweep = m.share * totalAngle;
+        if (sweep > 0.0008) {
+          const gap = Math.min(DONUT_GAP, sweep * 0.3);
+          const a0 = angle + gap;
+          const a1 = angle + sweep - gap;
+          if (a1 > a0) {
+            shapes.push({
+              kind: "arc",
+              center: [112, 112],
+              radius: DONUT_R,
+              startAngle: a0,
+              endAngle: a1,
+              stroke: m.color,
+              strokeWidth: DONUT_W,
+              cap: "butt",
+              join: "round",
+            });
+          }
+        }
+        angle += sweep;
+      });
+    }
+
+    const donutCanvas = ui.canvas({
+      key: "donut-canvas",
+      w: 224,
+      h: 224,
+      viewBox: [224, 224],
+      shapes: shapes,
+      role: "img",
+      label: "模型用量占比环形图",
+    });
+    const donutCenter = view.Memo("donut-center", baseSig, function () {
+      return ui.col(
+        { key: "donut-center", pin: { left: 0, top: 0, right: 0, bottom: 0 }, center: true, gap: 0 },
+        [
+          ui.text(fmt.tokens(total), { key: "v", size: 13, weight: "semibold", color: "text-strong", noWrap: true }),
+          ui.text("tokens", { key: "u", size: 11, color: "text-weaker", noWrap: true }),
+        ]
+      );
+    });
+    const donut = ui.box({ key: "donut", w: 224, h: 224 }, [donutCanvas, donutCenter]);
+
+    // 明细列表不随动画变化，局部 memo 避免每帧重建。
+    const listNode = view.Memo("models-list", baseSig, function () {
+      const listChildren = [];
+      items.forEach(function (m, i) {
+        if (i > 0) listChildren.push(ui.box({ key: "sep" + i, w: "full", h: 1, fill: "border-weak" }));
+        listChildren.push(
+          ui.col({ key: "row" + i, w: "full", gap: 2, py: 8 }, [
+            ui.row({ key: "top", w: "full", align: "center", gap: 8 }, [
+              ui.box({ key: "dot", w: 10, h: 10, radius: 2, fill: m.color, shrink: false }),
+              ui.text(m.label, { key: "name", size: 12, mono: true, color: "text-base", grow: 1, minW: 0, truncate: true, noWrap: true }),
+              ui.text(fmt.sharePercent(m.share), {
+                key: "pct",
+                size: 12,
+                mono: true,
+                color: "text-weaker",
+                tabular: true,
+                noWrap: true,
+                shrink: false,
+              }),
+            ]),
+            ui.row({ key: "val", w: "full", pl: 18, align: "center" }, [
+              ui.text(fmt.tokens(m.tokens), { key: "v", size: 12, color: "text-weaker", tabular: true, noWrap: true }),
+              ui.text(" tokens", { key: "u", size: 11, color: "text-weaker", noWrap: true }),
+            ]),
+          ])
+        );
+      });
+      return ui.col({ key: "list", grow: 1, minW: 240, gap: 0 }, listChildren);
+    });
+
+    children.push(
+      ui.row({ key: "usage", w: "full", gap: 24, align: "center", wrap: true, mt: 14, px: 6 }, [
+        ui.box({ key: "donut-col", grow: 1, minW: 240, center: true }, [donut]),
+        listNode,
+      ])
+    );
+    return ui.col(CARD, { key: "models", gap: 0 }, children);
+  }
+
+  // ---------- refresh row ----------
+  function renderRefreshRow(busy) {
+    const label = busy ? "更新中…" : state.statsAt ? "更新于 " + fmt.clock(state.statsAt) : "";
+    return ui.row({ key: "refresh-row", w: "full", align: "center", justify: "end", gap: 12 }, [
+      ui.text(label, { key: "updated", size: 12, color: "text-weaker", tabular: true, noWrap: true }),
+      ui.button({ key: "refresh", text: "刷新", icon: "refresh", variant: "outline", size: "normal", onPress: retryAll }),
+    ]);
+  }
+
+  // ---------- page ----------
+  function renderPage(view) {
+    const dark = view.dark === true;
+    if (state.stats === null && !state.statsLoading && !state.statsError) {
+      task.delay(0, function () {
+        ensureFresh(false);
+      });
+    }
+    if (state.animPending && !state.reducedMotion && state.stats && state.heat && !state.statsLoading && !state.heatLoading) {
+      state.animPending = false;
+      task.delay(0, function () {
+        startAnim();
+      });
+    }
+
+    // 非动画状态的签名：只有它变化时，静态区块与图表外壳才重新构建（动画每帧只重画两个 canvas）。
+    const baseSig = [
+      dark ? "d" : "l",
+      state.range,
+      state.statsRange,
+      state.heatMode,
+      state.statsAt,
+      state.lifetimeAt,
+      state.heatAt,
+      state.stats ? 1 : 0,
+      state.lifetime ? 1 : 0,
+      state.heat ? 1 : 0,
+      state.statsLoading ? 1 : 0,
+      state.heatLoading ? 1 : 0,
+      state.lifetimeLoading ? 1 : 0,
+      state.statsError,
+      state.lifetimeError,
+      state.heatError,
+    ].join("|");
+
+    // 首屏就渲染完整骨架（占位高度与最终一致），避免数据到达后顶部高度突变触发宿主的滚动锚定。
+    // 顶部静态块（摘要、热力图、范围、概览）不随动画变化，整体 memo。
+    const top = view.Memo("usage-top", baseSig, function () {
+      const blocks = [];
+      const lifetime = state.lifetime || (state.range === "all" ? state.stats : null);
+      blocks.push(renderSummary(lifetime));
+      const err = state.statsError || (!lifetime && state.lifetimeError) || "";
+      if (err) blocks.push(renderError(err, retryAll, "stats-error"));
+      blocks.push(renderHeatCard(dark));
+      blocks.push(renderRangeRow());
+      blocks.push(renderRangeOverview(state.stats));
+      return ui.col({ key: "usage-top", w: "full", gap: 16 }, blocks);
+    });
+
+    const data = animData(baseSig);
+    // 底部刷新行与范围脚注也不随动画变化。
+    const bottom = view.Memo("usage-bottom", baseSig, function () {
+      const tail = [renderRefreshRow(state.statsLoading || state.heatLoading)];
+      if (state.stats && state.stats.range && state.stats.range.from && state.stats.range.to) {
+        tail.push(
+          ui.text("统计范围 " + fmt.dateTime(state.stats.range.from) + " 至 " + fmt.dateTime(state.stats.range.to), {
+            key: "range-note",
+            size: 12,
+            color: "text-weaker",
+          })
+        );
+      }
+      return ui.col({ key: "usage-bottom", w: "full", gap: 16 }, tail);
+    });
+    const blocks = [
+      top,
+      renderTrendCard(view, dark, data, baseSig),
+      renderModelsCard(view, dark, data, baseSig),
+      bottom,
+    ];
+    return ui.col({ key: "usage-page", w: "full", gap: 16 }, blocks);
+  }
+
+  function renderCrash(e, where) {
+    let detail = "";
+    try {
+      detail = e && e.stack ? String(e.stack) : String(e);
+    } catch (x) {
+      detail = "无法读取错误信息";
+    }
+    const diag =
+      "init=0.0.8 where=" + where +
+      " stats=" + (state.stats ? "yes" : "no") +
+      " heat=" + (state.heat ? "yes" : "no") +
+      " buildTrend=" + typeof fmt.buildTrend +
+      " buildActivityGrid=" + typeof fmt.buildActivityGrid;
+    return ui.col({ w: "full", gap: 8, pad: 12, radius: 12, fill: "status-danger-bg" }, [
+      ui.text("用量统计渲染出错", { key: "t", size: 13, weight: "semibold", color: "status-danger" }),
+      ui.text(diag, { key: "d", size: 12, color: "status-danger", wrap: true, selectable: true }),
+      ui.text(detail || "未知错误", { key: "e", size: 12, color: "status-danger", wrap: true, selectable: true }),
+    ]);
+  }
+
+  ctx.AddSettingsPage({
+    id: "usage",
+    title: "用量统计",
+    description: "查看本机 Token 消耗、费用与模型分布",
+    icon: ICON,
+    render: function (view) {
+      try {
+        state.reducedMotion = view.reducedMotion === true;
+        const version =
+          "0.0.8|" + changed.Version() + "|" + (view.dark === true ? "d" : "l") + "|" + (view.reducedMotion === true ? "r" : "m");
+        return view.Memo("usage-page", version, function () {
+          try {
+            return renderPage(view);
+          } catch (e) {
+            return renderCrash(e, "renderPage");
+          }
+        });
+      } catch (e) {
+        return renderCrash(e, "render");
+      }
+    },
+  });
+
+  ctx.AddSlot({
+    id: "usage-entry",
+    at: "sidebar.footer",
+    order: 0,
+    render: function () {
+      return ui.col({ key: "usage-entry-wrap", w: "full", px: 8, pb: 6 }, [
+        ui.row(
+          {
+            key: "usage-entry",
+            w: "full",
+            align: "center",
+            gap: 8,
+            px: 8,
+            py: 6,
+            radius: 6,
+            hover: "surface-hover",
+            press: "surface-press",
+            cursor: "pointer",
+            focusable: true,
+            role: "button",
+            label: "用量统计",
+            hoverGroup: true,
+            hoverGroupColor: "text-strong",
+            onPress: openUsage,
+          },
+          [
+            ui.icon(ICON, { key: "icon", size: 16, color: "icon-weak", hoverGroupColor: "icon-strong" }),
+            ui.text("用量统计", {
+              key: "label",
+              size: 13,
+              weight: "medium",
+              color: "text-weak",
+              hoverGroupColor: "text-strong",
+            }),
+          ]
+        ),
+      ]);
+    },
+  });
+});

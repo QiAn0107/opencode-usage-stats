@@ -1,0 +1,1117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>用量统计 · ZCode 风格原型</title>
+<script>
+(function () {
+  var saved = null;
+  try { saved = localStorage.getItem("usage-preview-theme"); } catch (e) {}
+  var dark = saved ? saved === "dark" : !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+})();
+</script>
+<style>
+:root {
+  color-scheme: light;
+  --bg-base: #f8f8f8;
+  --surface-1: #ffffff;
+  --surface-2: #f2f2f2;
+  --surface-3: #e8e8e8;
+  --border-weak: #e8e8e8;
+  --border-base: #dadada;
+  --border-hover: rgba(13, 13, 13, .26);
+  --text-strong: #111111;
+  --text-base: #1d1d1d;
+  --text-weak: #676767;
+  --text-weaker: #8f8f8f;
+  --pill-bg: #f1f1f1;
+  --pill-active-bg: #ffffff;
+  --pill-active-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  --heat-0: #f1f2f4;
+  --heat-1: #cfe4ff;
+  --heat-2: #a7cbfe;
+  --heat-3: #6ba6fa;
+  --heat-4: #2f7be0;
+  --heat-border: rgba(13, 13, 13, .12);
+  --chart-1: #0b7fff;
+  --chart-2: #1e8a3e;
+  --chart-3: #9e77ed;
+  --chart-4: #e03131;
+  --chart-5: #e07b00;
+  --chart-6: #0aa7a7;
+  --tip-bg: #1c1c1c;
+  --tip-fg: #f5f5f5;
+  --tip-sub: #a8a8a8;
+  --tip-border: transparent;
+  --font-mono: ui-monospace, "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-base: #121212;
+  --surface-1: #1b1b1b;
+  --surface-2: #252525;
+  --surface-3: #303030;
+  --border-weak: #292929;
+  --border-base: #383838;
+  --border-hover: rgba(255, 255, 255, .34);
+  --text-strong: #f4f4f4;
+  --text-base: #e1e1e1;
+  --text-weak: #9b9b9b;
+  --text-weaker: #707070;
+  --pill-bg: #272727;
+  --pill-active-bg: #141414;
+  --pill-active-shadow: 0 0 0 1px rgba(255, 255, 255, .06);
+  --heat-0: #252525;
+  --heat-1: #22354e;
+  --heat-2: #2b4c78;
+  --heat-3: #3567a8;
+  --heat-4: #6fa9ee;
+  --heat-border: rgba(255, 255, 255, .1);
+  --chart-1: #4099ff;
+  --chart-2: #46bf72;
+  --chart-3: #7b5ce5;
+  --chart-4: #ff5c5c;
+  --chart-5: #ff8a30;
+  --chart-6: #42c8c8;
+  --tip-bg: #2b2b2b;
+  --tip-fg: #f5f5f5;
+  --tip-sub: #a8a8a8;
+  --tip-border: rgba(255, 255, 255, .08);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg-base);
+  color: var(--text-base);
+  font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  transition: background .18s ease, color .18s ease;
+}
+button { font-family: inherit; }
+.num { font-variant-numeric: tabular-nums; }
+
+.page { max-width: 860px; margin: 0 auto; padding: 36px 32px 48px; }
+
+/* ---------- header ---------- */
+.page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+.title-row { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.page-head h1 { margin: 0; font-size: 24px; line-height: 1.3; font-weight: 650; letter-spacing: -0.02em; color: var(--text-strong); }
+.page-badge {
+  display: inline-flex; align-items: center; height: 24px; padding: 0 10px;
+  border-radius: 999px; background: var(--surface-2); color: var(--text-weak);
+  font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.ghost-btn {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border-weak);
+  background: transparent; color: var(--text-weak); font-size: 12px; cursor: pointer;
+  transition: background .12s ease, color .12s ease;
+}
+.ghost-btn:hover { background: var(--surface-2); color: var(--text-strong); }
+.ghost-btn svg { width: 14px; height: 14px; display: block; }
+
+/* ---------- layout ---------- */
+.stack { display: flex; flex-direction: column; gap: 16px; }
+.card {
+  background: var(--surface-1); border-radius: 12px; padding: 16px 18px;
+  transition: background .18s ease;
+}
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.card-title { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: var(--text-strong); white-space: nowrap; }
+
+/* ---------- pill tabs ---------- */
+.pill-tabs {
+  display: inline-flex; align-items: center; flex: none; height: 28px; padding: 2px;
+  border-radius: 999px; background: var(--pill-bg);
+}
+.pill-tabs button {
+  appearance: none; border: 0; background: transparent; height: 24px; padding: 0 10px;
+  border-radius: 999px; font-size: 12px; font-weight: 500; line-height: 24px;
+  color: var(--text-weak); cursor: pointer; white-space: nowrap;
+  transition: background .12s ease, color .12s ease;
+}
+.pill-tabs button:hover { color: var(--text-strong); }
+.pill-tabs button.active {
+  background: var(--pill-active-bg); color: var(--text-strong);
+  box-shadow: var(--pill-active-shadow);
+}
+
+/* ---------- summary strip ---------- */
+.summary {
+  display: flex; align-items: center; background: var(--surface-1);
+  border-radius: 12px; padding: 4px 0;
+  transition: background .18s ease;
+}
+.sum-item { flex: 1 1 0; min-width: 0; padding: 12px 14px; text-align: center; }
+.sum-value {
+  font-size: 20px; font-weight: 600; line-height: 1.3; color: var(--text-strong);
+  white-space: nowrap;
+}
+.sum-label { margin-top: 2px; font-size: 12px; color: var(--text-weak); white-space: nowrap; }
+.sum-sep { width: 1px; height: 28px; flex: none; background: var(--border-weak); }
+
+/* ---------- token activity heatmap ---------- */
+.heat-card .card-head { margin-bottom: 14px; }
+.heat-grid { display: grid; grid-template-columns: repeat(52, minmax(0, 1fr)); column-gap: 2px; }
+.heat-col { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.heat-cell {
+  display: block; width: 100%; aspect-ratio: 1 / 1; border-radius: 3px;
+  background: var(--heat-0); border: 1px solid transparent;
+  transition: transform .12s ease, border-color .12s ease, background .18s ease;
+}
+.heat-cell.l0 { background: var(--heat-0); }
+.heat-cell.l1 { background: var(--heat-1); }
+.heat-cell.l2 { background: var(--heat-2); }
+.heat-cell.l3 { background: var(--heat-3); }
+.heat-cell.l4 { background: var(--heat-4); }
+.heat-cell.has { border-color: var(--heat-border); }
+.heat-grid.mode-daily .heat-cell:not(.future):hover {
+  transform: scale(1.14); border-color: var(--border-hover); position: relative; z-index: 1;
+}
+.heat-grid.mode-weekly .heat-col:hover .heat-cell,
+.heat-grid.mode-cumulative .heat-col:hover .heat-cell { border-color: var(--border-hover); }
+.heat-months {
+  display: grid; grid-template-columns: repeat(52, minmax(0, 1fr)); column-gap: 2px;
+  margin-top: 10px; font-size: 11px; line-height: 16px; color: var(--text-weaker);
+}
+.heat-months span { white-space: nowrap; overflow: visible; }
+
+/* ---------- range row + metrics ---------- */
+.range-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 2px 2px 0; flex-wrap: wrap;
+}
+.range-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--text-strong); }
+.range-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin-top: 10px; }
+.rstat { min-width: 0; padding: 6px 8px 2px; text-align: center; }
+.rstat + .rstat { border-left: 1px solid var(--border-weak); }
+.rstat-value {
+  font-size: 16px; font-weight: 600; line-height: 1.35; color: var(--text-strong);
+  white-space: nowrap;
+}
+.rstat-label { margin-top: 2px; font-size: 12px; color: var(--text-weak); white-space: nowrap; }
+
+/* ---------- trend chart ---------- */
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 12px; }
+.legend-item { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-weak); min-width: 0; }
+.legend-item i { width: 10px; height: 10px; border-radius: 2px; flex: none; display: block; }
+.legend-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trend-chart { position: relative; width: 100%; height: 220px; margin-top: 6px; }
+#trend-svg { display: block; width: 100%; height: 220px; overflow: visible; }
+#trend-svg text { font-size: 11px; fill: var(--text-weaker); }
+.trend-line {
+  stroke-dasharray: 1; stroke-dashoffset: 1;
+  animation: trend-draw 1.1s cubic-bezier(.25, .1, .25, 1) forwards;
+}
+@keyframes trend-draw { to { stroke-dashoffset: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .trend-line { animation: none; stroke-dashoffset: 0; }
+}
+.trend-hits { position: absolute; display: flex; }
+.trend-hit { flex: 1 1 0; min-width: 0; height: 100%; }
+
+/* ---------- model usage ---------- */
+.model-usage {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px; align-items: center; padding: 14px 6px 2px;
+}
+.donut-wrap { position: relative; width: 224px; height: 224px; margin: 0 auto; }
+.donut-wrap svg { display: block; width: 100%; height: 100%; overflow: visible; }
+#donut path { cursor: default; transition: filter .12s ease; }
+#donut path:hover { filter: brightness(1.12); }
+.donut-center {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 1px; pointer-events: none; text-align: center; padding: 0 36px;
+}
+.donut-total { font-size: 13px; font-weight: 600; color: var(--text-strong); white-space: nowrap; }
+.donut-unit { font-size: 11px; color: var(--text-weaker); }
+.model-list { min-width: 0; }
+.mu-item {
+  display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; column-gap: 8px; row-gap: 2px;
+  align-items: center; padding: 9px 0; border-bottom: 1px solid var(--border-weak);
+}
+.mu-item:last-child { border-bottom: 0; }
+.mu-dot { width: 10px; height: 10px; border-radius: 2px; display: block; }
+.mu-name {
+  font-family: var(--font-mono); font-size: 12px; color: var(--text-base);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.mu-pct { font-family: var(--font-mono); font-size: 12px; color: var(--text-weaker); white-space: nowrap; }
+.mu-val { grid-column: 2 / -1; font-size: 12px; color: var(--text-weaker); white-space: nowrap; }
+.mu-unit { font-size: 11px; color: var(--text-weaker); }
+
+/* ---------- refresh row ---------- */
+.refresh-row { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 2px 2px 0; }
+.updated { font-size: 12px; color: var(--text-weaker); }
+.refresh-btn {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+  border-radius: 8px; border: 1px solid var(--border-weak); background: var(--surface-1);
+  color: var(--text-strong); font-size: 12.5px; font-weight: 500; cursor: pointer;
+  transition: background .12s ease, border-color .12s ease;
+}
+.refresh-btn:hover { background: var(--surface-2); border-color: var(--border-base); }
+.refresh-btn svg { width: 14px; height: 14px; display: block; }
+.refresh-btn.spinning svg { animation: spin .6s ease; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.proto-note { margin: 0 2px; font-size: 11.5px; color: var(--text-weaker); opacity: .8; }
+
+/* ---------- tooltip ---------- */
+.tip {
+  position: fixed; left: 0; top: 0; z-index: 90; max-width: 300px; padding: 9px 12px;
+  border-radius: 10px; background: var(--tip-bg); color: var(--tip-fg);
+  border: 1px solid var(--tip-border); box-shadow: 0 8px 24px rgba(0, 0, 0, .28);
+  font-size: 12px; line-height: 1.5; pointer-events: none; opacity: 0;
+  transition: opacity .1s ease; font-variant-numeric: tabular-nums;
+}
+.tip.show { opacity: 1; }
+.tip-title { font-weight: 600; color: var(--tip-fg); white-space: nowrap; }
+.tip-body { color: var(--tip-sub); }
+.tip-row { display: flex; align-items: center; gap: 6px; margin-top: 4px; min-width: 0; }
+.tip-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; display: block; }
+.tip-name { color: var(--tip-sub); flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tip-val { display: inline-flex; align-items: baseline; gap: 4px; flex: none; color: var(--tip-fg); white-space: nowrap; }
+.tip-val b { font-family: var(--font-mono); font-weight: 600; }
+.tip-unit { color: var(--tip-sub); font-size: 11px; }
+.tip-pct { font-family: var(--font-mono); flex: none; color: var(--tip-sub); }
+
+/* ---------- responsive ---------- */
+@media (max-width: 720px) {
+  .page { padding: 24px 16px 36px; }
+  .summary { flex-direction: column; align-items: stretch; padding: 0; }
+  .sum-item { padding: 12px 16px; }
+  .sum-sep { width: auto; height: 1px; margin: 0 16px; }
+  .model-usage { grid-template-columns: 1fr; gap: 14px; }
+  .range-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 8px; }
+  .rstat:nth-child(3n + 1) { border-left: 0; }
+  .card { padding: 14px 14px; }
+  .heat-months { font-size: 10px; }
+}
+@media (max-width: 460px) {
+  .page-head h1 { font-size: 21px; }
+  .donut-wrap { width: 200px; height: 200px; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="page-head">
+    <div class="title-row">
+      <h1>用量统计</h1>
+      <span class="page-badge">本机用量</span>
+    </div>
+    <button class="ghost-btn" id="theme-toggle" type="button" title="原型预览：切换浅色 / 深色">
+      <span id="theme-icon"></span>
+      <span id="theme-label">深色</span>
+    </button>
+  </header>
+
+  <div class="stack">
+    <section class="summary" id="summary" aria-label="累计摘要"></section>
+
+    <section class="card heat-card" aria-label="Token 活动">
+      <div class="card-head">
+        <h2 class="card-title">Token 活动</h2>
+        <div class="pill-tabs" id="heat-modes" role="tablist" aria-label="Token 活动视图">
+          <button type="button" data-mode="daily" role="tab" class="active" aria-selected="true">每日</button>
+          <button type="button" data-mode="weekly" role="tab" aria-selected="false">每周</button>
+          <button type="button" data-mode="cumulative" role="tab" aria-selected="false">累计</button>
+        </div>
+      </div>
+      <div class="heat-grid mode-daily" id="heat-grid" role="img" aria-label="近 52 周 Token 活动热力图"></div>
+      <div class="heat-months" id="heat-months" aria-hidden="true"></div>
+    </section>
+
+    <div class="range-row">
+      <h2 class="range-title">时间范围</h2>
+      <div class="pill-tabs" id="ranges" role="tablist" aria-label="时间范围">
+        <button type="button" data-range="7d" role="tab" aria-selected="false">近 7 日</button>
+        <button type="button" data-range="30d" role="tab" class="active" aria-selected="true">近 30 日</button>
+        <button type="button" data-range="all" role="tab" aria-selected="false">全部</button>
+      </div>
+    </div>
+
+    <section class="card" id="range-metrics" aria-label="范围概览">
+      <div class="card-head">
+        <h2 class="card-title" id="range-title">近 30 日概览</h2>
+      </div>
+      <div class="range-stats" id="range-stats"></div>
+    </section>
+
+    <section class="card" aria-label="Token 趋势">
+      <div class="card-head">
+        <h2 class="card-title" id="trend-title">每日 Token 趋势图</h2>
+      </div>
+      <div class="legend" id="trend-legend" role="list"></div>
+      <div class="trend-chart" id="trend-chart">
+        <svg id="trend-svg" role="img" aria-label="按模型 Token 趋势"></svg>
+        <div class="trend-hits" id="trend-hits"></div>
+      </div>
+    </section>
+
+    <section class="card" aria-label="模型用量">
+      <div class="card-head">
+        <h2 class="card-title">模型用量</h2>
+      </div>
+      <div class="model-usage">
+        <div class="donut-wrap">
+          <svg id="donut" viewBox="0 0 224 224" role="img" aria-label="模型用量占比环形图"></svg>
+          <div class="donut-center" aria-hidden="true">
+            <div class="donut-total num" id="donut-total"></div>
+            <div class="donut-unit">tokens</div>
+          </div>
+        </div>
+        <div class="model-list" id="model-list" role="list"></div>
+      </div>
+    </section>
+
+    <div class="refresh-row">
+      <span class="updated num" id="updated"></span>
+      <button class="refresh-btn" id="refresh" type="button">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.7M13.2 2.8v2.8h-2.8"/></svg>
+        <span>刷新</span>
+      </button>
+    </div>
+
+    <p class="proto-note">原型预览 · 示例数据 · 仅用于确认视觉方向</p>
+  </div>
+</div>
+
+<div class="tip" id="tip" role="tooltip">
+  <div class="tip-title" id="tip-title"></div>
+  <div class="tip-body" id="tip-body"></div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var DAY_MS = 86400000;
+  var CHART_COLORS = ["var(--chart-1)", "var(--chart-2)", "var(--chart-3)", "var(--chart-4)", "var(--chart-5)", "var(--chart-6)"];
+
+  // 6 个示例模型（固定占比，最终展示顺序按所选范围的总量排序）
+  var MODEL_DEFS = [
+    { id: "claude-sonnet-4-5", provider: "anthropic", share: 0.41, period: 6.3, period2: 15.5, phase: 0.4, seed: 101 },
+    { id: "gpt-5.1-codex", provider: "openai", share: 0.25, period: 8.1, period2: 19.0, phase: 1.7, seed: 202 },
+    { id: "gemini-2.5-pro", provider: "google", share: 0.15, period: 5.2, period2: 13.0, phase: 2.9, seed: 303 },
+    { id: "grok-code-fast", provider: "opencode", share: 0.11, period: 9.4, period2: 21.0, phase: 0.9, seed: 404 },
+    { id: "deepseek-v3.2", provider: "deepseek", share: 0.05, period: 7.0, period2: 17.0, phase: 3.6, seed: 505 },
+    { id: "qwen3-coder", provider: "ollama", share: 0.03, period: 10.5, period2: 23.0, phase: 5.1, seed: 606 }
+  ];
+
+  var HIT_RATE = 82.4 / (8.2 + 82.4 + 4.0) * 100;
+  var LONGEST_SESSION_MIN = 147;
+
+  // ---------- formatting ----------
+  function pad2(n) { return n < 10 ? "0" + n : String(n); }
+  function groupInt(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+  function trimZeros(s) { return s.indexOf(".") >= 0 ? s.replace(/\.?0+$/, "") : s; }
+  function int(n) { return groupInt(Number(n) || 0); }
+  function tokens(n) {
+    var v = Number(n) || 0;
+    if (v < 0) return "-" + tokens(-v);
+    if (v >= 1e12) return trimZeros((v / 1e12).toFixed(2)) + " 万亿";
+    if (v >= 1e8) return trimZeros((v / 1e8).toFixed(2)) + " 亿";
+    if (v >= 1e4) return trimZeros((v / 1e4).toFixed(1)) + " 万";
+    return groupInt(v);
+  }
+  function money(n) {
+    var v = Number(n) || 0;
+    if (v === 0) return "$0.00";
+    if (v > 0 && v < 0.01) return "<$0.01";
+    return "$" + v.toFixed(2);
+  }
+  function pct(n) { return trimZeros((Number(n) || 0).toFixed(1)) + "%"; }
+  function shareText(share) {
+    var p = share * 100;
+    return (share >= 0.1 ? String(Math.round(p)) : String(Math.round(p * 10) / 10)) + "%";
+  }
+  function dateKey(d) { return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+  function fullDate(d) { return d.getFullYear() + "年" + (d.getMonth() + 1) + "月" + d.getDate() + "日"; }
+  function monthDay(d) { return (d.getMonth() + 1) + "月" + d.getDate() + "日"; }
+  function duration(min) {
+    var h = Math.floor(min / 60), m = Math.round(min % 60);
+    if (h && m) return h + " 小时 " + m + " 分";
+    if (h) return h + " 小时";
+    return m + " 分钟";
+  }
+  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+
+  // ---------- deterministic sample data ----------
+  function mulberry32(seed) {
+    return function () {
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      var t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  var rnd = mulberry32(20261230);
+  var modelRands = MODEL_DEFS.map(function (m) { return mulberry32(m.seed); });
+  var today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  var days = [];
+  for (var i = 364; i >= 0; i--) {
+    var d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    var dow = d.getDay();
+    var weekend = dow === 0 || dow === 6;
+    var tk;
+    if (i < 9) {
+      tk = Math.round((weekend ? 0.26 + rnd() * 0.26 : 0.56 + rnd() * 0.46) * 1e6);
+    } else if (weekend && rnd() < 0.42) {
+      tk = 0;
+    } else {
+      var f = weekend ? 0.1 + rnd() * 0.24 : 0.48 + rnd() * 0.52;
+      if (rnd() < 0.07) f *= 1.6;
+      tk = Math.round(f * 1e6);
+    }
+    var cost = Math.round(tk * (1.85e-7 + rnd() * 0.7e-7) * 100) / 100;
+    var steps = tk > 0 ? Math.round(tk / 9000 * (0.85 + rnd() * 0.3)) : 0;
+    var prompts = tk > 0 ? Math.round(steps / 4.3) : 0;
+    var turns = tk > 0 ? Math.max(1, Math.round(tk / 150000 * (0.7 + rnd() * 0.7))) : 0;
+
+    var weights = MODEL_DEFS.map(function (m, j) {
+      var wave = 1 + 0.34 * Math.sin(i / m.period + m.phase) + 0.16 * Math.sin(i / m.period2 + m.phase * 2.3);
+      var jitter = 0.8 + modelRands[j]() * 0.4;
+      return Math.max(0.001, m.share * wave * jitter);
+    });
+    var wsum = weights.reduce(function (s, w) { return s + w; }, 0) || 1;
+    var byModel = weights.map(function (w) { return Math.round(tk * w / wsum); });
+
+    days.push({
+      date: d, key: dateKey(d), tokens: tk, cost: cost, steps: steps,
+      prompts: prompts, turns: turns, byModel: byModel
+    });
+  }
+
+  var dayMap = {};
+  days.forEach(function (d) { dayMap[d.key] = d; });
+
+  // ---------- lifetime summary ----------
+  var totalAll = 0, peakDay = days[0];
+  days.forEach(function (d) {
+    totalAll += d.tokens;
+    if (d.tokens > peakDay.tokens) peakDay = d;
+  });
+  var streak = 0;
+  for (var s = days.length - 1; s >= 0 && days[s].tokens > 0; s--) streak++;
+  var longestStreak = 0, runStreak = 0;
+  days.forEach(function (d) {
+    if (d.tokens > 0) { runStreak++; if (runStreak > longestStreak) longestStreak = runStreak; }
+    else runStreak = 0;
+  });
+
+  // ---------- aggregation ----------
+  function aggregate(range) {
+    var subset = range === "7d" ? days.slice(-7) : range === "30d" ? days.slice(-30) : days;
+    var t = { tokens: 0, cost: 0, steps: 0, prompts: 0, turns: 0, activeDays: 0, sessions: 0 };
+    var byModel = {};
+    MODEL_DEFS.forEach(function (m) { byModel[m.id] = 0; });
+    subset.forEach(function (x) {
+      t.tokens += x.tokens; t.cost += x.cost; t.steps += x.steps; t.prompts += x.prompts; t.turns += x.turns;
+      if (x.tokens > 0) t.activeDays++;
+      MODEL_DEFS.forEach(function (m, j) { byModel[m.id] += x.byModel[j]; });
+    });
+    t.sessions = Math.max(1, Math.round(t.prompts / 6.4));
+    return { t: t, byModel: byModel };
+  }
+
+  function rankedModels(byModel) {
+    return MODEL_DEFS.map(function (m) {
+      return { id: m.id, provider: m.provider, tokens: byModel[m.id] || 0 };
+    }).sort(function (a, b) { return b.tokens - a.tokens; }).slice(0, 6).map(function (m, idx) {
+      m.color = CHART_COLORS[idx];
+      return m;
+    });
+  }
+
+  // ---------- state ----------
+  var state = {
+    heatMode: "daily",
+    range: "30d",
+    trend: null,
+    hoverIdx: -1,
+    modelUsage: []
+  };
+
+  // ---------- tooltip ----------
+  var tipEl = document.getElementById("tip");
+  var tipTitle = document.getElementById("tip-title");
+  var tipBody = document.getElementById("tip-body");
+
+  function positionTip(e) {
+    var w = tipEl.offsetWidth, h = tipEl.offsetHeight;
+    var x = e.clientX + 14;
+    var y = e.clientY - h - 12;
+    if (x + w > window.innerWidth - 8) x = e.clientX - w - 14;
+    if (x < 8) x = 8;
+    if (y < 8) y = e.clientY + 18;
+    tipEl.style.transform = "translate(" + x + "px, " + y + "px)";
+  }
+  function showTip(title, bodyHtml, e) {
+    tipTitle.textContent = title;
+    tipBody.innerHTML = bodyHtml || "";
+    tipEl.classList.add("show");
+    if (e) positionTip(e);
+  }
+  function hideTip() { tipEl.classList.remove("show"); }
+
+  // ---------- summary ----------
+  function renderSummary() {
+    var items = [
+      ["累计 Token", tokens(totalAll)],
+      ["峰值 Token", tokens(peakDay.tokens)],
+      ["最长会话", duration(LONGEST_SESSION_MIN)],
+      ["当前连续", int(streak) + " 天"],
+      ["最长连续", int(longestStreak) + " 天"]
+    ];
+    document.getElementById("summary").innerHTML = items.map(function (it) {
+      return '<div class="sum-item"><div class="sum-value num">' + it[1] + '</div><div class="sum-label">' + it[0] + "</div></div>";
+    }).join('<span class="sum-sep" aria-hidden="true"></span>');
+  }
+
+  // ---------- heatmap ----------
+  function buildHeatWeeks() {
+    var todayDow = today.getDay(); // 0 = 周日
+    var endWeekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - todayDow);
+    var firstStart = new Date(endWeekStart.getFullYear(), endWeekStart.getMonth(), endWeekStart.getDate() - 51 * 7);
+    var weeks = [];
+    for (var w = 0; w < 52; w++) {
+      var week = [];
+      for (var r = 0; r < 7; r++) {
+        var date = new Date(firstStart.getFullYear(), firstStart.getMonth(), firstStart.getDate() + w * 7 + r);
+        var key = dateKey(date);
+        var rec = dayMap[key];
+        week.push({
+          date: date,
+          key: key,
+          tokens: rec ? rec.tokens : 0,
+          turns: rec ? rec.turns : 0,
+          future: date.getTime() > today.getTime()
+        });
+      }
+      weeks.push(week);
+    }
+    return weeks;
+  }
+  var heatWeeks = buildHeatWeeks();
+  var maxDaily = 0;
+  heatWeeks.forEach(function (week) { week.forEach(function (c) { if (c.tokens > maxDaily) maxDaily = c.tokens; }); });
+  var weeklyTokens = heatWeeks.map(function (week) { return week.reduce(function (s, c) { return s + c.tokens; }, 0); });
+  var weeklyTurns = heatWeeks.map(function (week) { return week.reduce(function (s, c) { return s + c.turns; }, 0); });
+  var maxWeekly = Math.max.apply(null, weeklyTokens);
+  var cumTokens = [], cumTurns = [], runT = 0, runR = 0;
+  weeklyTokens.forEach(function (v, idx) { runT += v; runR += weeklyTurns[idx]; cumTokens.push(runT); cumTurns.push(runR); });
+  var maxCum = cumTokens[cumTokens.length - 1] || 1;
+
+  function levelFor(v, max) {
+    if (v <= 0 || max <= 0) return 0;
+    return Math.min(4, Math.max(1, Math.ceil(v / max * 4)));
+  }
+  function filledFor(v, max) {
+    if (v <= 0 || max <= 0) return 0;
+    return Math.min(7, Math.max(1, Math.ceil(v / max * 7)));
+  }
+
+  var heatGrid = document.getElementById("heat-grid");
+  var heatMonths = document.getElementById("heat-months");
+
+  function renderHeat() {
+    var mode = state.heatMode;
+    var html = "";
+
+    heatWeeks.forEach(function (week, w) {
+      var colTitle = "", colSub = "", colLevel = 0, colFill = 0;
+      // 本周还没过完：tooltip 截止到最后已经过去的一天，不显示未来日期
+      var lastDay = week[6];
+      if (lastDay.future) {
+        for (var lk = 6; lk >= 0; lk--) { if (!week[lk].future) { lastDay = week[lk]; break; } }
+      }
+      if (mode === "weekly") {
+        var wv = weeklyTokens[w];
+        colLevel = levelFor(wv, maxWeekly);
+        colFill = filledFor(wv, maxWeekly);
+        colTitle = monthDay(week[0].date) + " - " + monthDay(lastDay.date);
+        colSub = tokens(wv) + " tokens · " + int(weeklyTurns[w]) + " 轮消息";
+      } else if (mode === "cumulative") {
+        var cv = cumTokens[w];
+        colLevel = levelFor(cv, maxCum);
+        colFill = filledFor(cv, maxCum);
+        colTitle = "截至 " + fullDate(lastDay.date);
+        colSub = "累计 " + tokens(cv) + " tokens · " + int(cumTurns[w]) + " 轮消息";
+      }
+
+      var colAttrs = mode === "daily" ? "" : ' data-tip-title="' + colTitle + '" data-tip-sub="' + colSub + '"';
+      var cells = "";
+      for (var r = 0; r < 7; r++) {
+        var c = week[r];
+        if (mode === "daily") {
+          var lv = levelFor(c.tokens, maxDaily);
+          var tip = c.future ? "" : ' data-tip-title="' + fullDate(c.date) + '" data-tip-sub="' + tokens(c.tokens) + " tokens · " + int(c.turns) + ' 轮消息"';
+          cells += '<span class="heat-cell l' + lv + (c.tokens > 0 ? " has" : "") + (c.future ? " future" : "") + '"' + tip + "></span>";
+        } else {
+          var isFilled = colFill > 0 && r >= 7 - colFill;
+          cells += '<span class="heat-cell l' + (isFilled ? colLevel : 0) + (isFilled ? " has" : "") + '"></span>';
+        }
+      }
+      html += '<div class="heat-col"' + colAttrs + ">" + cells + "</div>";
+    });
+
+    heatGrid.className = "heat-grid mode-" + mode;
+    heatGrid.innerHTML = html;
+
+    // 月份标签：锚定在包含每月 1 日的那一列，最多显示最近 12 个月
+    var labels = [];
+    heatWeeks.forEach(function (week) {
+      var firstOfMonth = null;
+      for (var k = 0; k < 7; k++) {
+        if (!week[k].future && week[k].date.getDate() === 1) { firstOfMonth = week[k]; break; }
+      }
+      var md = firstOfMonth || week[0];
+      var key = md.date.getFullYear() + "-" + pad2(md.date.getMonth() + 1);
+      var last = labels[labels.length - 1];
+      if (last && last.key === key) last.span++;
+      else labels.push({ key: key, text: (md.date.getMonth() + 1) + "月", span: 1 });
+    });
+    var hidden = Math.max(0, labels.length - 12);
+    labels.forEach(function (l, idx) { if (idx < hidden) l.text = ""; });
+    heatMonths.innerHTML = labels.map(function (l) {
+      return '<span style="grid-column: span ' + l.span + '">' + l.text + "</span>";
+    }).join("");
+  }
+
+  heatGrid.addEventListener("mouseover", function (e) {
+    var mode = state.heatMode;
+    var el;
+    if (mode === "daily") {
+      el = e.target.closest ? e.target.closest(".heat-cell") : null;
+      if (el && el.classList.contains("future")) { hideTip(); return; }
+    } else {
+      el = e.target.closest ? e.target.closest(".heat-col") : null;
+    }
+    if (!el) return;
+    var title = el.getAttribute("data-tip-title");
+    if (!title) { hideTip(); return; }
+    showTip(title, el.getAttribute("data-tip-sub"), e);
+  });
+  heatGrid.addEventListener("mousemove", function (e) {
+    if (tipEl.classList.contains("show")) positionTip(e);
+  });
+  heatGrid.addEventListener("mouseout", function (e) {
+    var from = e.target.closest ? e.target.closest("[data-tip-title]") : null;
+    var to = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest("[data-tip-title]") : null;
+    if (from && to && from === to) return;
+    hideTip();
+  });
+
+  // ---------- range metrics ----------
+  function renderRangeMetrics(agg) {
+    var titles = { "7d": "近 7 日概览", "30d": "近 30 日概览", "all": "累计概览" };
+    document.getElementById("range-title").textContent = titles[state.range] || "用量概览";
+    var items = [
+      ["Token", tokens(agg.t.tokens)],
+      ["费用", money(agg.t.cost)],
+      ["缓存命中率", pct(HIT_RATE)],
+      ["会话", int(agg.t.sessions)],
+      ["请求", int(agg.t.prompts)],
+      ["步数", int(agg.t.steps)]
+    ];
+    document.getElementById("range-stats").innerHTML = items.map(function (it) {
+      return '<div class="rstat"><div class="rstat-value num">' + it[1] + '</div><div class="rstat-label">' + it[0] + "</div></div>";
+    }).join("");
+  }
+
+  // ---------- trend chart ----------
+  function trendData(range) {
+    if (range === "all") {
+      var buckets = {};
+      days.forEach(function (d) {
+        var k = d.date.getFullYear() * 12 + d.date.getMonth();
+        var b = buckets[k] || (buckets[k] = { total: 0, byModel: {} });
+        b.total += d.tokens;
+        MODEL_DEFS.forEach(function (m, j) { b.byModel[m.id] = (b.byModel[m.id] || 0) + d.byModel[j]; });
+      });
+      var keys = Object.keys(buckets).map(Number).sort(function (a, b) { return a - b; }).slice(-12);
+      return {
+        title: "每月 Token 趋势图",
+        points: keys.map(function (k) {
+          var month = k % 12 + 1, year = Math.floor(k / 12);
+          return {
+            label: month + "月",
+            fullLabel: year + "年" + month + "月",
+            total: buckets[k].total,
+            byModel: buckets[k].byModel
+          };
+        })
+      };
+    }
+    var n = range === "7d" ? 7 : 30;
+    return {
+      title: "每日 Token 趋势图",
+      points: days.slice(-n).map(function (d) {
+        var byModel = {};
+        MODEL_DEFS.forEach(function (m, j) { byModel[m.id] = d.byModel[j]; });
+        return {
+          label: (d.date.getMonth() + 1) + "月" + d.date.getDate() + "日",
+          fullLabel: (d.date.getMonth() + 1) + "月" + d.date.getDate() + "日",
+          total: d.tokens,
+          byModel: byModel
+        };
+      })
+    };
+  }
+
+  function textWidth(str, size) {
+    var w = 0;
+    for (var k = 0; k < str.length; k++) {
+      var code = str.charCodeAt(k);
+      w += code > 255 ? size : size * 0.6;
+    }
+    return w;
+  }
+
+  function smoothPath(points, topY, bottomY) {
+    if (!points.length) return "";
+    if (points.length === 1) {
+      return "M" + points[0].x.toFixed(2) + " " + points[0].y.toFixed(2) + " L" + (points[0].x + 0.01).toFixed(2) + " " + points[0].y.toFixed(2);
+    }
+    var d = "M" + points[0].x.toFixed(2) + " " + points[0].y.toFixed(2);
+    for (var k = 0; k < points.length - 1; k++) {
+      var p0 = points[k - 1] || points[k];
+      var p1 = points[k];
+      var p2 = points[k + 1];
+      var p3 = points[k + 2] || p2;
+      var c1x = p1.x + (p2.x - p0.x) / 6;
+      var c1y = clamp(p1.y + (p2.y - p0.y) / 6, topY, bottomY);
+      var c2x = p2.x - (p3.x - p1.x) / 6;
+      var c2y = clamp(p2.y - (p3.y - p1.y) / 6, topY, bottomY);
+      d += " C" + c1x.toFixed(2) + " " + c1y.toFixed(2) + " " + c2x.toFixed(2) + " " + c2y.toFixed(2) + " " + p2.x.toFixed(2) + " " + p2.y.toFixed(2);
+    }
+    return d;
+  }
+
+  function pickTicks(pts, xs, padL, padR, W, fontSize, minGap) {
+    var n = pts.length;
+    if (n <= 1) return [0];
+    var widths = pts.map(function (p) { return textWidth(p.label, fontSize); });
+    var keep = [0];
+    var lastEdge = xs[0] + widths[0] / 2;
+    for (var k = 1; k < n - 1; k++) {
+      var left = xs[k] - widths[k] / 2;
+      if (left >= lastEdge + minGap) { keep.push(k); lastEdge = xs[k] + widths[k] / 2; }
+    }
+    var lastLeft = xs[n - 1] - widths[n - 1] / 2;
+    while (keep.length > 1) {
+      var top = keep[keep.length - 1];
+      if (xs[top] + widths[top] / 2 + minGap <= lastLeft) break;
+      keep.pop();
+    }
+    keep.push(n - 1);
+    return keep;
+  }
+
+  function showTrendTip(i) {
+    var t = state.trend;
+    if (!t) return;
+    var p = t.points[i];
+    var rows = "";
+    t.series.forEach(function (s) {
+      var v = s.values[i];
+      if (v > 0) {
+        rows += '<div class="tip-row"><span class="tip-dot" style="background:' + s.color + '"></span>' +
+          '<span class="tip-name">' + s.id + "</span>" +
+          '<span class="tip-val"><b>' + tokens(v) + '</b><span class="tip-unit">tokens</span></span></div>';
+      }
+    });
+    showTip(p.fullLabel + " - " + tokens(p.total) + " tokens", rows, null);
+  }
+
+  function drawTrendHover(i) {
+    var t = state.trend;
+    var hoverG = document.getElementById("trend-hover");
+    if (!t || !hoverG || i < 0) { if (hoverG) hoverG.innerHTML = ""; return; }
+    var dots = "";
+    t.series.forEach(function (s, j) {
+      if (s.values[i] > 0) {
+        dots += '<circle cx="' + t.xs[i].toFixed(2) + '" cy="' + t.ys[j][i].toFixed(2) + '" r="4" fill="' + s.color + '" stroke="var(--surface-1)" stroke-width="2"/>';
+      }
+    });
+    hoverG.innerHTML = dots;
+    showTrendTip(i);
+  }
+
+  function clearTrendHover() {
+    state.hoverIdx = -1;
+    var hoverG = document.getElementById("trend-hover");
+    if (hoverG) hoverG.innerHTML = "";
+  }
+
+  function renderTrend(animate) {
+    var data = trendData(state.range);
+    var agg = aggregate(state.range);
+    var models = rankedModels(agg.byModel);
+    document.getElementById("trend-title").textContent = data.title;
+    document.getElementById("trend-legend").innerHTML = models.map(function (m) {
+      return '<span class="legend-item" role="listitem"><i style="background:' + m.color + '"></i><span>' + m.id + "</span></span>";
+    }).join("");
+
+    var pts = data.points;
+    var n = pts.length;
+    var series = models.map(function (m) {
+      return { id: m.id, color: m.color, values: pts.map(function (p) { return p.byModel[m.id] || 0; }) };
+    });
+    var maxVal = 0;
+    series.forEach(function (s) { s.values.forEach(function (v) { if (v > maxVal) maxVal = v; }); });
+    maxVal = maxVal || 1;
+
+    var chart = document.getElementById("trend-chart");
+    var svg = document.getElementById("trend-svg");
+    var hits = document.getElementById("trend-hits");
+    var W = Math.max(320, chart.clientWidth || 0);
+    var H = 220, padL = 28, padR = 28, top = 10, bottom = 30;
+    var plotW = W - padL - padR;
+    var plotH = H - top - bottom;
+    var bottomY = top + plotH;
+
+    var xs = pts.map(function (_, k) { return padL + (n <= 1 ? plotW / 2 : (k / (n - 1)) * plotW); });
+    function yOf(v) { return top + (1 - v / maxVal) * plotH; }
+    var ys = series.map(function (s) { return s.values.map(yOf); });
+
+    var svgHtml = "";
+    for (var g = 0; g < 4; g++) {
+      var gy = top + (plotH * g / 3);
+      svgHtml += '<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--border-weak)" stroke-width="1" stroke-dasharray="3 3"/>';
+    }
+    var lineAttrs = animate === false ? "" : ' class="trend-line" pathLength="1"';
+    series.forEach(function (s, j) {
+      var pts2 = s.values.map(function (v, k) { return { x: xs[k], y: ys[j][k] }; });
+      svgHtml += '<path' + lineAttrs + ' d="' + smoothPath(pts2, top, bottomY) + '" fill="none" stroke="' + s.color + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+    });
+    var fontSize = 11;
+    var ticks = pickTicks(pts, xs, padL, padR, W, fontSize, 14);
+    ticks.forEach(function (k) {
+      svgHtml += '<text x="' + xs[k].toFixed(2) + '" y="' + (H - 7) + '" text-anchor="middle">' + pts[k].label + "</text>";
+    });
+    svgHtml += '<g id="trend-hover"></g>';
+
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("width", W);
+    svg.setAttribute("height", H);
+    svg.style.height = H + "px";
+    svg.innerHTML = svgHtml;
+
+    hits.style.left = padL + "px";
+    hits.style.top = top + "px";
+    hits.style.width = plotW + "px";
+    hits.style.height = plotH + "px";
+    hits.innerHTML = pts.map(function (_, k) { return '<div class="trend-hit" data-i="' + k + '"></div>'; }).join("");
+
+    state.trend = { points: pts, series: series, xs: xs, ys: ys };
+    state.hoverIdx = -1;
+  }
+
+  var trendHits = document.getElementById("trend-hits");
+  trendHits.addEventListener("mousemove", function (e) {
+    var hit = e.target.closest ? e.target.closest(".trend-hit") : null;
+    if (!hit) { clearTrendHover(); hideTip(); return; }
+    var idx = Number(hit.getAttribute("data-i"));
+    if (state.hoverIdx !== idx) {
+      state.hoverIdx = idx;
+      drawTrendHover(idx);
+    }
+    positionTip(e);
+  });
+  trendHits.addEventListener("mouseleave", function () {
+    clearTrendHover();
+    hideTip();
+  });
+
+  // ---------- model usage (donut + list) ----------
+  function polar(cx, cy, r, angle) {
+    return [cx + r * Math.cos(angle), cy + r * Math.sin(angle)];
+  }
+  function arcPath(a0, a1) {
+    var cx = 112, cy = 112, outer = 96, inner = 63;
+    var large = a1 - a0 > Math.PI ? 1 : 0;
+    var o0 = polar(cx, cy, outer, a0), o1 = polar(cx, cy, outer, a1);
+    var i1 = polar(cx, cy, inner, a1), i0 = polar(cx, cy, inner, a0);
+    return "M" + o0[0].toFixed(2) + " " + o0[1].toFixed(2) +
+      " A" + outer + " " + outer + " 0 " + large + " 1 " + o1[0].toFixed(2) + " " + o1[1].toFixed(2) +
+      " L" + i1[0].toFixed(2) + " " + i1[1].toFixed(2) +
+      " A" + inner + " " + inner + " 0 " + large + " 0 " + i0[0].toFixed(2) + " " + i0[1].toFixed(2) + " Z";
+  }
+
+  var donutRaf = null;
+
+  function paintDonut(models, progress) {
+    var donut = document.getElementById("donut");
+    if (models.length === 1) {
+      donut.innerHTML = '<circle cx="112" cy="112" r="79.5" fill="none" stroke="' + models[0].color + '" stroke-width="33" data-i="0"/>';
+      return;
+    }
+    var totalAngle = Math.PI * 2 * progress;
+    var angle = -Math.PI / 2;
+    var paths = "";
+    models.forEach(function (m, idx) {
+      var sweep = m.share * totalAngle;
+      if (sweep > 0.0008) {
+        var gap = Math.min(Math.PI / 720, sweep * 0.3);
+        paths += '<path d="' + arcPath(angle + gap, angle + sweep - gap) + '" fill="' + m.color + '" stroke="var(--surface-1)" stroke-width="1.5" data-i="' + idx + '"/>';
+      }
+      angle += sweep;
+    });
+    donut.innerHTML = paths;
+  }
+
+  function animateDonut(models, animate) {
+    if (donutRaf !== null) { cancelAnimationFrame(donutRaf); donutRaf = null; }
+    var reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    if (animate === false || reduce || models.length === 1) { paintDonut(models, 1); return; }
+    var start = null, dur = 1100;
+    paintDonut(models, 0);
+    function frame(ts) {
+      if (start === null) start = ts;
+      var t = Math.min(1, (ts - start) / dur);
+      paintDonut(models, 1 - Math.pow(1 - t, 3));
+      if (t < 1) donutRaf = requestAnimationFrame(frame);
+      else donutRaf = null;
+    }
+    donutRaf = requestAnimationFrame(frame);
+  }
+
+  function renderModels(animate) {
+    var agg = aggregate(state.range);
+    var models = rankedModels(agg.byModel);
+    var total = 0;
+    models.forEach(function (m) { total += m.tokens; });
+    models.forEach(function (m) { m.share = total > 0 ? m.tokens / total : 0; });
+    document.getElementById("donut-total").textContent = tokens(total);
+    state.modelUsage = models;
+    animateDonut(models, animate);
+
+    document.getElementById("model-list").innerHTML = models.map(function (m) {
+      return '<div class="mu-item" role="listitem">' +
+        '<span class="mu-dot" style="background:' + m.color + '"></span>' +
+        '<span class="mu-name">' + m.id + "</span>" +
+        '<span class="mu-pct num">' + shareText(m.share) + "</span>" +
+        '<span class="mu-val num">' + tokens(m.tokens) + ' <span class="mu-unit">tokens</span></span>' +
+        "</div>";
+    }).join("");
+  }
+
+  var donutEl = document.getElementById("donut");
+  donutEl.addEventListener("mouseover", function (e) {
+    var path = e.target.closest ? e.target.closest("path[data-i], circle[data-i]") : null;
+    if (!path) return;
+    var m = state.modelUsage[Number(path.getAttribute("data-i"))];
+    if (!m) return;
+    var body = '<div class="tip-row"><span class="tip-dot" style="background:' + m.color + '"></span>' +
+      '<span class="tip-name">' + tokens(m.tokens) + ' tokens</span>' +
+      '<span class="tip-pct num">' + shareText(m.share) + "</span></div>";
+    showTip(m.id, body, e);
+  });
+  donutEl.addEventListener("mousemove", function (e) {
+    if (tipEl.classList.contains("show") && e.target.closest && e.target.closest("path[data-i], circle[data-i]")) positionTip(e);
+  });
+  donutEl.addEventListener("mouseout", function (e) {
+    var from = e.target.closest ? e.target.closest("path[data-i], circle[data-i]") : null;
+    if (!from) return;
+    var to = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest("path[data-i], circle[data-i]") : null;
+    if (to) return;
+    hideTip();
+  });
+
+  // ---------- render orchestration ----------
+  function renderRangeArea() {
+    var agg = aggregate(state.range);
+    renderRangeMetrics(agg);
+    renderTrend();
+    renderModels();
+  }
+
+  function setUpdated(date) {
+    document.getElementById("updated").textContent = "更新于 " + pad2(date.getHours()) + ":" + pad2(date.getMinutes());
+  }
+
+  // ---------- events: heat modes ----------
+  var heatModes = document.getElementById("heat-modes");
+  heatModes.addEventListener("click", function (e) {
+    var btn = e.target.closest ? e.target.closest("button[data-mode]") : null;
+    if (!btn || btn.dataset.mode === state.heatMode) return;
+    state.heatMode = btn.dataset.mode;
+    Array.prototype.forEach.call(heatModes.querySelectorAll("button"), function (b) {
+      var on = b === btn;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    hideTip();
+    renderHeat();
+  });
+
+  // ---------- events: ranges ----------
+  var rangesEl = document.getElementById("ranges");
+  rangesEl.addEventListener("click", function (e) {
+    var btn = e.target.closest ? e.target.closest("button[data-range]") : null;
+    if (!btn || btn.dataset.range === state.range) return;
+    state.range = btn.dataset.range;
+    Array.prototype.forEach.call(rangesEl.querySelectorAll("button"), function (b) {
+      var on = b === btn;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    hideTip();
+    clearTrendHover();
+    renderRangeArea();
+  });
+
+  // ---------- events: refresh ----------
+  document.getElementById("refresh").addEventListener("click", function () {
+    var btn = this;
+    btn.classList.remove("spinning");
+    void btn.offsetWidth;
+    btn.classList.add("spinning");
+    setTimeout(function () { btn.classList.remove("spinning"); }, 650);
+    setUpdated(new Date());
+  });
+
+  // ---------- events: theme ----------
+  var rootEl = document.documentElement;
+  var SUN = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/></svg>';
+  var MOON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 9.8A5.6 5.6 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7Z"/></svg>';
+  function syncThemeButton() {
+    var dark = rootEl.dataset.theme === "dark";
+    document.getElementById("theme-icon").innerHTML = dark ? MOON : SUN;
+    document.getElementById("theme-label").textContent = dark ? "深色" : "浅色";
+  }
+  document.getElementById("theme-toggle").addEventListener("click", function () {
+    var next = rootEl.dataset.theme === "dark" ? "light" : "dark";
+    rootEl.dataset.theme = next;
+    try { localStorage.setItem("usage-preview-theme", next); } catch (e) {}
+    syncThemeButton();
+  });
+
+  // ---------- resize ----------
+  var resizeTimer;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      if (state.trend) { renderTrend(false); hideTip(); }
+    }, 120);
+  });
+
+  // ---------- init ----------
+  syncThemeButton();
+  renderSummary();
+  renderHeat();
+  renderRangeArea();
+  setUpdated(new Date());
+})();
+</script>
+</body>
+</html>
