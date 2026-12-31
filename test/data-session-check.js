@@ -78,6 +78,26 @@ const request = async function (method, p) {
   assert.strictEqual(hourSum, heat.days["2026-12-30"].tokens, "hour buckets sum to today's day total");
   assert.ok(heat.hours[11].tokens > 0, "messages at 11:xx land in hour 11");
   assert.ok(heat.hours[10].tokens > 0, "messages at 10:50 land in hour 10");
+
+  // incremental scan: only the changed session is fetched, no double counting, same result as full scan
+  const now2 = now + 2 * HOUR;
+  sessions[0].time.updated = now2 - 30 * MIN;
+  messagesBySession.s1.assistant.unshift(msg(now2 - 40 * MIN, true));
+  const requested = [];
+  const request2 = async function (method, p) {
+    requested.push(p);
+    return request(method, p);
+  };
+  const second = await data.loadHeatmap(request2, { now: now2, cache: heat });
+  assert.strictEqual(second.scanned, 1, "only the changed session is scanned");
+  assert.strictEqual(second.sessions, 3, "active sessions still listed");
+  assert.ok(!requested.some(function (p) { return p.indexOf("/s2/") >= 0 || p.indexOf("/s3/") >= 0; }), "unchanged sessions are not fetched");
+  const incKey = "2026-12-30";
+  assert.strictEqual(second.days[incKey].tokens, heat.days[incKey].tokens + 115, "incremental adds only the new message tokens");
+  assert.strictEqual(second.hours[13].tokens, 115, "new message lands in hour 13");
+  const full2 = await data.loadHeatmap(request, { now: now2, cache: null });
+  assert.strictEqual(second.days[incKey].tokens, full2.days[incKey].tokens, "incremental day total matches full scan");
+  assert.strictEqual(second.longestSessionMs, full2.longestSessionMs, "incremental longest session matches full scan");
   console.log("data.js session check OK: longestSessionMs =", heat.longestSessionMs / MIN, "min");
 })().catch(function (e) {
   console.error(e);

@@ -58,12 +58,18 @@ module.exports = plugin.defineWindow(function (ctx) {
   } catch (e) {}
   const changed = ctx.CreateSignal();
 
-  // 宿主 Store：记住上次选择的时间范围与热力图模式；没有 Store 服务时退回默认值。
-  let prefsStore = null;
+  // 宿主 Store：记住上次选择的时间范围与热力图模式，以及上次扫描结果（用于增量刷新和秒开）。
+  // 没有 Store 服务时退回默认值，每次打开做全量扫描。
+  let Store = null;
   try {
-    const Store = ctx.GetService("Store");
+    Store = ctx.GetService("Store");
+  } catch (e) {}
+  let prefsStore = null;
+  let heatCacheStore = null;
+  try {
     if (Store && typeof Store.Value === "function") {
       prefsStore = Store.Value("prefs", { range: "all", heatMode: "daily" });
+      heatCacheStore = Store.Value("heatCache", null);
     }
   } catch (e) {}
 
@@ -84,6 +90,31 @@ module.exports = plugin.defineWindow(function (ctx) {
     } catch (e) {}
   }
 
+  function readHeatCache() {
+    if (!heatCacheStore) return null;
+    try {
+      const v = heatCacheStore.Get();
+      if (!data.isHeatCache(v)) return null;
+      const today = fmt.dayKey(Date.now());
+      if (v.hoursDay !== today) {
+        // 缓存是昨天或更早的：今日小时桶清空（当日新消息会在增量刷新时补上），日聚合保留。
+        const hours = [];
+        for (let h = 0; h < 24; h++) hours.push({ tokens: 0, models: {} });
+        return Object.assign({}, v, { hours: hours, hoursDay: today });
+      }
+      return v;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveHeatCache(heat) {
+    if (!heatCacheStore) return;
+    try {
+      heatCacheStore.Set(heat);
+    } catch (e) {}
+  }
+
   let disposed = false;
   let animTimer = null;
   ctx.Disposing.Connect(function () {
@@ -95,6 +126,7 @@ module.exports = plugin.defineWindow(function (ctx) {
   });
 
   const savedPrefs = readPrefs();
+  const cachedHeat = readHeatCache();
   const state = {
     range:
       savedPrefs.range === "today" ||
@@ -118,11 +150,11 @@ module.exports = plugin.defineWindow(function (ctx) {
     lifetimeLoading: false,
     lifetimeAt: 0,
     lifetimeSeq: 0,
-    heat: null,
-    grid: null,
+    heat: cachedHeat,
+    grid: cachedHeat ? fmt.buildActivityGrid(Date.now(), cachedHeat.days) : null,
     heatError: "",
     heatLoading: false,
-    heatAt: 0,
+    heatAt: cachedHeat && cachedHeat.savedAt ? cachedHeat.savedAt : 0,
     heatSeq: 0,
     anim: 1,
     animPending: true,
@@ -266,9 +298,12 @@ module.exports = plugin.defineWindow(function (ctx) {
     });
   }
 
-  function refreshHeat(force) {
+  // mode: "full" 手动全量重扫；"incremental" 忽略新鲜度做一次增量刷新；否则只在缺失/超过 60s 时增量刷新。
+  function refreshHeat(mode) {
     if (disposed) return;
     if (state.heatLoading) return;
+    const full = mode === "full";
+    const force = full || mode === "incremental";
     if (!force && state.heat && Date.now() - state.heatAt <= STALE_MS) return;
     const seq = ++state.heatSeq;
     state.heatLoading = true;
@@ -278,7 +313,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       let heat = null;
       let failure = "";
       try {
-        heat = await data.loadHeatmap(request, { now: Date.now() });
+        heat = await data.loadHeatmap(request, { now: Date.now(), cache: full ? null : state.heat });
       } catch (e) {
         failure = errorText(e);
       }
@@ -288,6 +323,7 @@ module.exports = plugin.defineWindow(function (ctx) {
         state.heatAt = Date.now();
         state.heatError = "";
         state.grid = fmt.buildActivityGrid(Date.now(), heat.days);
+        saveHeatCache(heat);
       } else {
         state.heatError = failure || "加载失败";
       }
@@ -296,12 +332,13 @@ module.exports = plugin.defineWindow(function (ctx) {
     });
   }
 
-  function ensureFresh(force) {
+  // heatMode 为空时只有热力图缺失或过期才做增量刷新；"incremental" / "full" 由调用方强制指定。
+  function ensureFresh(force, heatMode) {
     if (disposed) return;
     const now = Date.now();
     if (force || !state.stats || now - state.statsAt > STALE_MS) refreshStats(force);
     if (state.range !== "all" && (force || !state.lifetime || now - state.lifetimeAt > STALE_MS)) refreshLifetime(force);
-    if (force || !state.heat || now - state.heatAt > STALE_MS) refreshHeat(force);
+    refreshHeat(heatMode);
   }
 
   let routeHooked = false;
@@ -315,7 +352,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       if (!usageOpen) {
         usageOpen = true;
         state.animPending = true; // 每次打开页面都重播折线/环形过渡动画
-        ensureFresh(true);
+        ensureFresh(true, "incremental");
       }
     } else {
       usageOpen = false;
@@ -370,11 +407,11 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function retryAll() {
     state.animPending = true;
-    ensureFresh(true);
+    ensureFresh(true, "full");
   }
 
   function retryHeat() {
-    refreshHeat(true);
+    refreshHeat("full");
   }
 
   Server.Connected.Connect(function () {
@@ -708,23 +745,21 @@ module.exports = plugin.defineWindow(function (ctx) {
           const v = pts[i].models[m.key] || 0;
           raw.push({ x: xs[i], y: TOP + (1 - v / maxVal) * (BOTTOM - TOP) });
         }
-        // 预计算整条曲线：每段 C 字符串与逐点前缀，动画每帧只重算截断处的 1~2 段。
+        // 预计算整条单调三次曲线：每段控制点、C 字符串与逐点前缀；动画每帧只重算截断处的一段。
+        const controls = fmt.monotoneBezierControls(raw);
         const coords = raw.map(function (p) { return p.x.toFixed(2) + " " + p.y.toFixed(2); });
         const segs = [];
         const prefix = ["M" + coords[0]];
         for (let k = 0; k < raw.length - 1; k++) {
-          const q0 = raw[k - 1] || raw[k];
-          const q1 = raw[k];
-          const q2 = raw[k + 1];
-          const q3 = raw[k + 2] || q2;
-          const c1x = q1.x + (q2.x - q0.x) / 6;
-          const c1y = clampY(q1.y + (q2.y - q0.y) / 6, TOP, BOTTOM);
-          const c2x = q2.x - (q3.x - q1.x) / 6;
-          const c2y = clampY(q2.y - (q3.y - q1.y) / 6, TOP, BOTTOM);
-          segs.push(" C" + c1x.toFixed(2) + " " + c1y.toFixed(2) + " " + c2x.toFixed(2) + " " + c2y.toFixed(2) + " " + q2.x.toFixed(2) + " " + q2.y.toFixed(2));
+          const c = controls[k];
+          const p2 = raw[k + 1];
+          segs.push(
+            " C" + c[0].toFixed(2) + " " + c[1].toFixed(2) + " " + c[2].toFixed(2) + " " + c[3].toFixed(2) +
+              " " + p2.x.toFixed(2) + " " + p2.y.toFixed(2)
+          );
           prefix.push(prefix[k] + segs[k]);
         }
-        return { raw: raw, coords: coords, prefix: prefix, full: raw.length >= 2 ? prefix[raw.length - 1] : "" };
+        return { raw: raw, controls: controls, prefix: prefix, full: raw.length >= 2 ? prefix[raw.length - 1] : "" };
       });
       geo = { n: n, xs: xs, W: W, H: H, TOP: TOP, BOTTOM: BOTTOM, series: series };
     }
@@ -737,12 +772,8 @@ module.exports = plugin.defineWindow(function (ctx) {
     return dataCache;
   }
 
-  function clampY(v, lo, hi) {
-    return Math.min(hi, Math.max(lo, v));
-  }
-
-  // 按 progress 截取预计算曲线，输出与 smoothPath(trimCurve(raw, progress)) 一致的 path。
-  function curvePath(curve, progress, top, bottom) {
+  // 按 progress 截取预计算曲线：沿用单调三次的控制点，末段用 De Casteljau 取 [0, frac] 子曲线。
+  function curvePath(curve, progress) {
     const raw = curve.raw;
     const n = raw.length;
     if (n < 2) return "";
@@ -754,31 +785,27 @@ module.exports = plugin.defineWindow(function (ctx) {
     const idx = Math.min(segs - 1, Math.floor(exact));
     const frac = exact - idx;
     if (frac <= 1e-6) return idx > 0 ? curve.prefix[idx] : "";
-    const a = raw[idx];
-    const b = raw[idx + 1];
-    const qx = a.x + (b.x - a.x) * frac;
-    const qy = a.y + (b.y - a.y) * frac;
-    let d = idx > 0 ? curve.prefix[idx - 1] : "M" + curve.coords[0];
-    if (idx >= 1) {
-      // 段 idx-1：下一控制点依赖截断点
-      const a0 = raw[idx - 2] || raw[idx - 1];
-      const a1 = raw[idx - 1];
-      const a2 = raw[idx];
-      const c1x = a1.x + (a2.x - a0.x) / 6;
-      const c1y = clampY(a1.y + (a2.y - a0.y) / 6, top, bottom);
-      const c2x = a2.x - (qx - a1.x) / 6;
-      const c2y = clampY(a2.y - (qy - a1.y) / 6, top, bottom);
-      d += " C" + c1x.toFixed(2) + " " + c1y.toFixed(2) + " " + c2x.toFixed(2) + " " + c2y.toFixed(2) + " " + a2.x.toFixed(2) + " " + a2.y.toFixed(2);
-    }
-    // 最后一段：从 raw[idx] 到截断点
-    const b0 = raw[idx - 1] || raw[idx];
-    const b1 = raw[idx];
-    const c1x2 = b1.x + (qx - b0.x) / 6;
-    const c1y2 = clampY(b1.y + (qy - b0.y) / 6, top, bottom);
-    const c2x2 = qx - (qx - b1.x) / 6;
-    const c2y2 = clampY(qy - (qy - b1.y) / 6, top, bottom);
-    d += " C" + c1x2.toFixed(2) + " " + c1y2.toFixed(2) + " " + c2x2.toFixed(2) + " " + c2y2.toFixed(2) + " " + qx.toFixed(2) + " " + qy.toFixed(2);
-    return d;
+    const p0 = raw[idx];
+    const p3 = raw[idx + 1];
+    const c = curve.controls[idx];
+    const q0x = p0.x + (c[0] - p0.x) * frac;
+    const q0y = p0.y + (c[1] - p0.y) * frac;
+    const q1x = c[0] + (c[2] - c[0]) * frac;
+    const q1y = c[1] + (c[3] - c[1]) * frac;
+    const q2x = c[2] + (p3.x - c[2]) * frac;
+    const q2y = c[3] + (p3.y - c[3]) * frac;
+    const r0x = q0x + (q1x - q0x) * frac;
+    const r0y = q0y + (q1y - q0y) * frac;
+    const r1x = q1x + (q2x - q1x) * frac;
+    const r1y = q1y + (q2y - q1y) * frac;
+    const sx = r0x + (r1x - r0x) * frac;
+    const sy = r0y + (r1y - r0y) * frac;
+    return (
+      curve.prefix[idx] +
+      " C" + q0x.toFixed(2) + " " + q0y.toFixed(2) +
+      " " + r0x.toFixed(2) + " " + r0y.toFixed(2) +
+      " " + sx.toFixed(2) + " " + sy.toFixed(2)
+    );
   }
 
   // ---------- trend chart ----------
@@ -796,7 +823,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     const n = geo.n;
     const shapes = [];
     lineModels.forEach(function (m, idx) {
-      const d = curvePath(geo.series[idx], progress, TOP, BOTTOM);
+      const d = curvePath(geo.series[idx], progress);
       if (d) {
         shapes.push({
           kind: "path",

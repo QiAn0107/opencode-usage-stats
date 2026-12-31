@@ -140,6 +140,8 @@ async function flush(rounds) {
 const server = {
   statsCalls: 0,
   statsPaths: [],
+  sessionCalls: 0,
+  messageCalls: 0,
   RequestAsync: async function (method, p) {
     if (server.failStats && p.startsWith("/api/experimental/session/stats")) {
       return { ok: false, status: 500, error: "boom" };
@@ -153,9 +155,13 @@ const server = {
       const isAll = !/from=/.test(p);
       return { ok: true, json: { data: statsPayload(isAll ? "all" : "7d") } };
     }
-    if (p.startsWith("/api/session?")) return { ok: true, json: { data: sessions, cursor: null } };
+    if (p.startsWith("/api/session?")) {
+      server.sessionCalls++;
+      return { ok: true, json: { data: sessions, cursor: null } };
+    }
     const m = p.match(/^\/api\/session\/([^/]+)\/message\?type=([a-z]+)/);
     if (m) {
+      server.messageCalls++;
       const type = m[2];
       const src = m[1] === "s1" ? msgs.concat(msgsY) : [];
       return { ok: true, json: { data: type === "assistant" ? src : [], cursor: null } };
@@ -182,7 +188,8 @@ const storeService = {
   Value: function (name, def) {
     return {
       Get: function () { return Object.prototype.hasOwnProperty.call(storeData, name) ? storeData[name] : def; },
-      Set: function (v) { storeData[name] = v; },
+      // mimic the host: values must be plain JSON data
+      Set: function (v) { storeData[name] = JSON.parse(JSON.stringify(v)); },
       Version: function () { return 0; },
       Changed: { Connect: function () {} },
     };
@@ -246,6 +253,20 @@ assert.strictEqual(todayTrend.points[9].label, "9时", "hourly point label");
 assert.strictEqual(todayTrend.points[0].total, 0, "empty hour has zero tokens");
 assert.strictEqual(todayTrend.points[9].total, 42, "hourly point tokens");
 assert.strictEqual(todayTrend.points[9].fullLabel, "12月30日 09:00", "hourly point full label");
+// monotone Hermite curve: peak tangent is horizontal and control points never overshoot the data range
+const peakPts = [
+  { x: 0, y: 100 },
+  { x: 100, y: 8 },
+  { x: 200, y: 188 },
+];
+const peakCtrl = fmtLocal.monotoneBezierControls(peakPts);
+assert.strictEqual(peakCtrl.length, 2, "one control quad per segment");
+assert.strictEqual(peakCtrl[0][3], 8, "left control at the peak is horizontal");
+assert.strictEqual(peakCtrl[1][1], 8, "right control at the peak is horizontal");
+assert.ok(
+  peakCtrl.every(function (c) { return c[1] >= 8 && c[3] >= 8; }),
+  "monotone controls stay within the point range"
+);
 assert.ok(ctx._page && ctx._page.id === "usage", "settings page registered");
 assert.strictEqual(ctx._page.title, "用量统计");
 assert.ok(ctx._slot && ctx._slot.id === "usage-entry");
@@ -600,8 +621,9 @@ function clickLabel(root, label) {
   });
   assert.ok(hoverCells > 350, "daily cells get hover highlight: " + hoverCells);
 
-  // 5) header refresh button: spinning icon while busy, normal icon when idle
+  // 5) header refresh button: spinning icon while busy, normal icon when idle; manual refresh rescans fully
   let actionsNow = ctx._page.renderActions(view);
+  const msgCallsBeforeRefresh = server.messageCalls;
   clickLabel(actionsNow, "刷新");
   tree = ctx._page.render(view);
   actionsNow = ctx._page.renderActions(view);
@@ -612,6 +634,7 @@ function clickLabel(root, label) {
   const updating = find(heatHead, function (n) { return n.t === "text" && n.p && n.p.key === "heat-updating"; });
   assert.ok(updating && updating.content === "正在更新热力图…", "updating label shows in heat card header");
   await flush();
+  assert.ok(server.messageCalls > msgCallsBeforeRefresh, "manual refresh performs a full heat scan");
   tree = ctx._page.render(view);
   actionsNow = ctx._page.renderActions(view);
   const idleBtn = find(actionsNow, function (n) { return n.t === "button" && n.p && n.p.key === "refresh"; });
@@ -619,12 +642,18 @@ function clickLabel(root, label) {
   assert.ok(!find(tree, function (n) { return n.p && n.p.key === "heat-updating"; }), "updating label cleared after load");
   assert.ok(texts(tree).includes("累计 Token"));
 
-  // 5b) opening the usage settings page via route change forces a refresh each time
+  // 5b) opening the usage settings page via route change refreshes stats and incrementally checks the heat cache
   const callsBeforeOpen = server.statsCalls;
+  const msgCallsBeforeOpen = server.messageCalls;
+  const listCallsBeforeOpen = server.sessionCalls;
+  const cacheAfterLoad = storeData.heatCache;
+  assert.ok(cacheAfterLoad && cacheAfterLoad.v === 1 && cacheAfterLoad.perSession && cacheAfterLoad.perSession.s1, "heat scan result cached");
   appService._routeCb({ kind: "settings", settingsPage: "general" });
   appService._routeCb({ kind: "settings", settingsPage: "usage-stats.usage" });
   await flush();
   assert.ok(server.statsCalls > callsBeforeOpen, "opening usage page refreshes data");
+  assert.ok(server.sessionCalls > listCallsBeforeOpen, "incremental open lists sessions");
+  assert.strictEqual(server.messageCalls, msgCallsBeforeOpen, "incremental open skips unchanged sessions' messages");
   const callsAfterOpen = server.statsCalls;
   tree = ctx._page.render(view);
   assert.strictEqual(server.statsCalls, callsAfterOpen, "re-render while open does not refresh again");
@@ -717,9 +746,13 @@ function clickLabel(root, label) {
   tree = ctx._page.render(view);
   setupFn(ctx);
   memoCache.clear(); // a reloaded plugin runtime starts with an empty host render cache
+  const msgCallsBeforeRestart = server.messageCalls;
   tree = ctx._page.render(view);
   assert.ok(texts(tree).includes("近 7 日概览"), "restores saved range before data loads");
+  assert.ok(texts(tree).includes("claude-sonnet-4-5"), "cached heat renders models before any network scan");
+  assert.ok(storeData.heatCache && storeData.heatCache.v === 1 && storeData.heatCache.days, "heat cache persisted in host Store");
   await flush();
+  assert.strictEqual(server.messageCalls, msgCallsBeforeRestart, "warm cache skips message requests when nothing changed");
   tree = ctx._page.render(view);
   assert.ok(texts(tree).includes("近 7 日概览"), "restores saved range after restart");
   let restoredWeekly = 0;

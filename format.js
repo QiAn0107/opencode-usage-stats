@@ -489,24 +489,72 @@ function clamp(v, lo, hi) {
   return Math.min(hi, Math.max(lo, v));
 }
 
-// 经过各点的 Catmull-Rom 平滑曲线（SVG path d），控制点限制在绘图区内避免过冲。
+// 单调三次 Hermite（Fritsch–Carlson/PCHIP）切线：C1 连续、不过冲，极值点切线为 0（峰顶圆滑而不是尖角）。
+function monotoneTangents(points) {
+  const n = points ? points.length : 0;
+  const m = [];
+  if (n === 0) return m;
+  if (n === 1) {
+    m.push(0);
+    return m;
+  }
+  const d = [];
+  for (let i = 0; i < n - 1; i++) {
+    const h = points[i + 1].x - points[i].x;
+    d.push(h !== 0 ? (points[i + 1].y - points[i].y) / h : 0);
+  }
+  m.push(d[0]);
+  for (let i = 1; i < n - 1; i++) {
+    const a = d[i - 1];
+    const b = d[i];
+    if (a * b <= 0) {
+      m.push(0);
+    } else {
+      const hPrev = points[i].x - points[i - 1].x;
+      const hNext = points[i + 1].x - points[i].x;
+      const w1 = 2 * hNext + hPrev;
+      const w2 = hNext + 2 * hPrev;
+      const denom = w1 / a + w2 / b;
+      m.push(denom !== 0 ? (w1 + w2) / denom : 0);
+    }
+  }
+  m.push(d[n - 2]);
+  return m;
+}
+
+// 每段的 Bezier 控制点 [c1x, c1y, c2x, c2y]（单调三次 Hermite 转 cubic Bezier）。
+function monotoneBezierControls(points) {
+  const n = points ? points.length : 0;
+  const out = [];
+  if (n < 2) return out;
+  const m = monotoneTangents(points);
+  for (let i = 0; i < n - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const h = p2.x - p1.x;
+    out.push([
+      p1.x + h / 3,
+      p1.y + (m[i] * h) / 3,
+      p2.x - h / 3,
+      p2.y - (m[i + 1] * h) / 3,
+    ]);
+  }
+  return out;
+}
+
+// 经过各点的单调平滑曲线（SVG path d），切线连续且不会超出相邻点的值域。
 function smoothPath(points, topY, bottomY) {
   if (!points || points.length === 0) return "";
   if (points.length === 1) {
     const p = points[0];
     return "M" + p.x.toFixed(2) + " " + p.y.toFixed(2) + " L" + (p.x + 0.01).toFixed(2) + " " + p.y.toFixed(2);
   }
+  const controls = monotoneBezierControls(points);
   let d = "M" + points[0].x.toFixed(2) + " " + points[0].y.toFixed(2);
   for (let k = 0; k < points.length - 1; k++) {
-    const p0 = points[k - 1] || points[k];
-    const p1 = points[k];
+    const c = controls[k];
     const p2 = points[k + 1];
-    const p3 = points[k + 2] || p2;
-    const c1x = p1.x + (p2.x - p0.x) / 6;
-    const c1y = clamp(p1.y + (p2.y - p0.y) / 6, topY, bottomY);
-    const c2x = p2.x - (p3.x - p1.x) / 6;
-    const c2y = clamp(p2.y - (p3.y - p1.y) / 6, topY, bottomY);
-    d += " C" + c1x.toFixed(2) + " " + c1y.toFixed(2) + " " + c2x.toFixed(2) + " " + c2y.toFixed(2) + " " + p2.x.toFixed(2) + " " + p2.y.toFixed(2);
+    d += " C" + c[0].toFixed(2) + " " + c[1].toFixed(2) + " " + c[2].toFixed(2) + " " + c[3].toFixed(2) + " " + p2.x.toFixed(2) + " " + p2.y.toFixed(2);
   }
   return d;
 }
@@ -561,6 +609,7 @@ module.exports = {
   rankModels: rankModels,
   textWidth: textWidth,
   pickAxisTicks: pickAxisTicks,
+  monotoneBezierControls: monotoneBezierControls,
   smoothPath: smoothPath,
   trimCurve: trimCurve,
 };

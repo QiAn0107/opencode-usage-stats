@@ -4,6 +4,7 @@
 //  - 汇总区间：GET /api/experimental/session/stats?tools=none[&from=...]
 //  - 每日明细：GET /api/session 列表 → 逐会话 assistant/compaction 消息，按本地日累加
 //    Token、assistant 轮数，以及按模型的 Token（同一次扫描，不额外发请求）。
+//  - 扫描结果可缓存：按会话记录水位与活动分段，下次只拉增量消息。
 
 const fmt = require("./format.js");
 
@@ -13,8 +14,9 @@ const MESSAGE_PAGE = 200; // 消息列表 limit 上限为 200
 const SESSION_PAGE = 1000;
 const MAX_SESSION_PAGES = 50;
 const MAX_MESSAGE_PAGES = 100;
-const CONCURRENCY = 6;
+const CONCURRENCY = 10;
 const SESSION_GAP_MS = 60 * 60 * 1000; // 超过 1 小时无消息视为新的一次会话，不把隔天续聊算成一次
+const HEAT_CACHE_VERSION = 1;
 
 function buildStatsPath(range, nowMs) {
   const params = ["tools=none"];
@@ -87,10 +89,142 @@ async function listSessions(request) {
   return out;
 }
 
-// 倒序翻页直到早于 cutoff 的消息。后续页只带 type + cursor（带 order 会被服务端拒绝）。
-async function collectSessionMessages(request, sessionId, type, cutoff, sink, onCreated) {
+function emptyHours() {
+  const hours = [];
+  for (let h = 0; h < 24; h++) hours.push({ tokens: 0, models: {} });
+  return hours;
+}
+
+function validSessionCache(rec) {
+  return !!(
+    rec &&
+    typeof rec === "object" &&
+    typeof rec.seen === "number" &&
+    typeof rec.watermark === "number" &&
+    Array.isArray(rec.segments)
+  );
+}
+
+function isHeatCache(cache) {
+  if (
+    !(
+      cache &&
+      cache.v === HEAT_CACHE_VERSION &&
+      cache.days &&
+      typeof cache.days === "object" &&
+      cache.perSession &&
+      typeof cache.perSession === "object" &&
+      Array.isArray(cache.hours) &&
+      cache.hours.length === 24
+    )
+  ) {
+    return false;
+  }
+  const ids = Object.keys(cache.perSession);
+  for (let i = 0; i < ids.length; i++) {
+    if (!validSessionCache(cache.perSession[ids[i]])) return false;
+  }
+  return true;
+}
+
+function cloneDay(day) {
+  const models = {};
+  const src = day && day.models ? day.models : {};
+  Object.keys(src).forEach(function (k) {
+    models[k] = src[k];
+  });
+  return {
+    tokens: day && typeof day.tokens === "number" ? day.tokens : 0,
+    turns: day && typeof day.turns === "number" ? day.turns : 0,
+    models: models,
+  };
+}
+
+function cloneHours(hours) {
+  const out = emptyHours();
+  for (let h = 0; h < 24; h++) {
+    const rec = hours[h];
+    if (!rec) continue;
+    out[h].tokens = typeof rec.tokens === "number" ? rec.tokens : 0;
+    const models = rec.models || {};
+    Object.keys(models).forEach(function (k) {
+      out[h].models[k] = models[k];
+    });
+  }
+  return out;
+}
+
+// 只保留 cutoff 之后的活动分段；跨 cutoffs 的分段起点夹到 cutoff（误差不超过 1 小时，仅影响极少数边界会话）。
+function pruneSegments(segments, cutoff) {
+  const out = [];
+  (segments || []).forEach(function (seg) {
+    if (!Array.isArray(seg) || seg.length < 2) return;
+    const s = seg[0];
+    const e = seg[1];
+    if (typeof s !== "number" || typeof e !== "number" || e < cutoff) return;
+    out.push([Math.max(s, cutoff), e]);
+  });
+  return out;
+}
+
+function segmentsFromTimes(times) {
+  if (!times || times.length === 0) return [];
+  const sorted = times.slice().sort(function (a, b) {
+    return a - b;
+  });
+  const segs = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] - prev > SESSION_GAP_MS) {
+      segs.push([start, prev]);
+      start = sorted[i];
+    }
+    prev = sorted[i];
+  }
+  segs.push([start, prev]);
+  return segs;
+}
+
+// 新消息时间都晚于旧水位（>= 旧分段末尾）；按时间顺序接到最后一段或另起一段。
+function mergeSegments(segments, times) {
+  const segs = [];
+  (segments || []).forEach(function (seg) {
+    segs.push([seg[0], seg[1]]);
+  });
+  if (!times || times.length === 0) return segs;
+  const sorted = times.slice().sort(function (a, b) {
+    return a - b;
+  });
+  sorted.forEach(function (t) {
+    if (segs.length === 0) {
+      segs.push([t, t]);
+      return;
+    }
+    const last = segs[segs.length - 1];
+    if (t >= last[1] && t - last[1] <= SESSION_GAP_MS) {
+      last[1] = t;
+    } else if (t > last[1]) {
+      segs.push([t, t]);
+    }
+  });
+  return segs;
+}
+
+function longestOfSegments(segments) {
+  let max = 0;
+  (segments || []).forEach(function (seg) {
+    const span = seg[1] - seg[0];
+    if (span > max) max = span;
+  });
+  return max;
+}
+
+// 倒序翻页收集 cutoff 之后、stopAt 之后的消息。后续页只带 type + cursor（带 order 会被服务端拒绝）。
+async function collectMessages(request, sessionId, type, cutoff, stopAt) {
   const base = "/api/session/" + encodeURIComponent(sessionId) + "/message?type=" + type;
   let path = base + "&limit=" + MESSAGE_PAGE + "&order=desc";
+  const out = [];
   for (let page = 0; page < MAX_MESSAGE_PAGES; page++) {
     const body = await fetchBody(request, path);
     const batch = Array.isArray(body.data) ? body.data : [];
@@ -98,30 +232,63 @@ async function collectSessionMessages(request, sessionId, type, cutoff, sink, on
     for (let i = 0; i < batch.length; i++) {
       const m = batch[i];
       const created = m && m.time && typeof m.time.created === "number" ? m.time.created : 0;
-      if (created && created < cutoff) {
+      if (!created) continue;
+      if (created < cutoff || (stopAt && created <= stopAt)) {
         reachedOld = true;
         continue;
       }
-      if (created) {
-        if (onCreated) onCreated(created);
-        if (m.tokens) sink(m, created, type);
+      const hasTokens = !!m.tokens;
+      let model = "";
+      if (hasTokens) {
+        const ref = m.model || (m.modelID ? { providerID: m.providerID, id: m.modelID } : null);
+        model = ref && (ref.id || ref.providerID) ? modelName(ref) : "unknown";
       }
+      out.push({
+        created: created,
+        total: hasTokens ? fmt.totalTokens(m.tokens) : 0,
+        tokens: hasTokens,
+        model: model,
+        type: type,
+      });
     }
     const next = body.cursor && body.cursor.next;
     if (reachedOld || !next) break;
     path = base + "&cursor=" + encodeURIComponent(next);
   }
+  return out;
 }
 
 async function loadHeatmap(request, options) {
   const opts = options || {};
   const now = opts.now || Date.now();
   const cutoff = now - HEATMAP_DAYS * DAY_MS;
+  const cutoffKey = fmt.dayKey(cutoff);
+  const todayKey = fmt.dayKey(now);
+  let cache = isHeatCache(opts.cache) ? opts.cache : null;
   const sessions = await listSessions(request);
+  const sessionById = {};
+  sessions.forEach(function (s) {
+    if (s && typeof s.id === "string") sessionById[s.id] = s;
+  });
 
-  // 最长会话：近一年扫描到的消息里，相邻消息间隔不超过 1 小时的最长连续时段
-  // （同一会话隔天续聊、或会话对象从创建到最终更新的跨度不算一次会话）。
-  let longestSessionMs = 0;
+  // 缓存里有会话被删除，或某会话 updated 倒退（如恢复备份）：全量重建，避免残留/重复统计。
+  if (cache) {
+    const cachedIds = Object.keys(cache.perSession);
+    for (let i = 0; i < cachedIds.length; i++) {
+      const id = cachedIds[i];
+      const listed = sessionById[id];
+      if (!listed) {
+        cache = null;
+        break;
+      }
+      const t = listed.time || {};
+      const seen = Math.max(t.updated || 0, t.created || 0);
+      if (seen < cache.perSession[id].seen) {
+        cache = null;
+        break;
+      }
+    }
+  }
 
   const active = sessions.filter(function (s) {
     if (!s || typeof s.id !== "string") return false;
@@ -130,80 +297,136 @@ async function loadHeatmap(request, options) {
     return seen === 0 || seen >= cutoff;
   });
 
-  // days: { "YYYY-MM-DD": { tokens, turns, models: { [modelKey]: tokens } } }
+  // 从缓存恢复：按 cutoffs 清理过期日桶与今日小时桶；只复用结构合法的会话缓存。
   const days = {};
-  // 今日按小时桶（0–23 时），供「今日」趋势图使用；只累计当天消息。
-  const hours = [];
-  for (let h = 0; h < 24; h++) hours.push({ tokens: 0, models: {} });
-  const todayKey = fmt.dayKey(now);
+  let hours = emptyHours();
+  const prevSessions = {};
+  if (cache) {
+    Object.keys(cache.days).forEach(function (key) {
+      if (key >= cutoffKey) days[key] = cloneDay(cache.days[key]);
+    });
+    if (cache.hoursDay === todayKey) hours = cloneHours(cache.hours);
+    Object.keys(cache.perSession).forEach(function (id) {
+      const rec = cache.perSession[id];
+      if (validSessionCache(rec)) prevSessions[id] = rec;
+    });
+  }
+
+  function sinkEvent(ev) {
+    if (!ev.tokens) return;
+    const key = fmt.dayKey(ev.created);
+    let day = days[key];
+    if (!day) day = days[key] = { tokens: 0, turns: 0, models: {} };
+    day.tokens += ev.total;
+    if (ev.type === "assistant") day.turns += 1;
+    day.models[ev.model] = (day.models[ev.model] || 0) + ev.total;
+    if (key === todayKey) {
+      const bucket = hours[fmt.hourOf(ev.created)];
+      bucket.tokens += ev.total;
+      bucket.models[ev.model] = (bucket.models[ev.model] || 0) + ev.total;
+    }
+  }
+
+  // 先分流：seen 未变的会话直接用缓存分段；其余会话并行增量拉取（assistant + compaction 同时发）。
+  const perSession = {};
+  const pending = [];
+  active.forEach(function (session) {
+    const t = session.time || {};
+    const seen = Math.max(t.updated || 0, t.created || 0);
+    const prev = prevSessions[session.id] || null;
+    if (prev && prev.seen === seen) {
+      perSession[session.id] = {
+        seen: seen,
+        watermark: prev.watermark,
+        segments: pruneSegments(prev.segments, cutoff),
+      };
+    } else {
+      pending.push({ session: session, seen: seen, prev: prev });
+    }
+  });
+
   let scanned = 0;
   let failed = 0;
   let lastError = null;
   let index = 0;
 
-  function sink(m, created, type) {
-    const key = fmt.dayKey(created);
-    let day = days[key];
-    if (!day) day = days[key] = { tokens: 0, turns: 0, models: {} };
-    const total = fmt.totalTokens(m.tokens);
-    day.tokens += total;
-    if (type === "assistant") day.turns += 1;
-    const ref = m.model || (m.modelID ? { providerID: m.providerID, id: m.modelID } : null);
-    const name = ref && (ref.id || ref.providerID) ? modelName(ref) : "unknown";
-    day.models[name] = (day.models[name] || 0) + total;
-    if (key === todayKey) {
-      const bucket = hours[fmt.hourOf(created)];
-      bucket.tokens += total;
-      bucket.models[name] = (bucket.models[name] || 0) + total;
-    }
-  }
-
   async function worker() {
-    while (index < active.length) {
-      const session = active[index++];
-      const times = [];
-      const onCreated = function (created) {
-        times.push(created);
-      };
+    while (index < pending.length) {
+      const job = pending[index++];
+      const session = job.session;
+      const prev = job.prev;
+      const stopAt = prev ? prev.watermark : 0;
       try {
-        await collectSessionMessages(request, session.id, "assistant", cutoff, sink, onCreated);
-        await collectSessionMessages(request, session.id, "compaction", cutoff, sink, onCreated);
-        scanned++;
-        times.sort(function (a, b) { return a - b; });
-        let start = 0;
-        for (let i = 1; i <= times.length; i++) {
-          if (i === times.length || times[i] - times[i - 1] > SESSION_GAP_MS) {
-            const span = times[i - 1] - times[start];
-            if (span > longestSessionMs) longestSessionMs = span;
-            start = i;
-          }
+        const results = await Promise.all([
+          collectMessages(request, session.id, "assistant", cutoff, stopAt),
+          collectMessages(request, session.id, "compaction", cutoff, stopAt),
+        ]);
+        const events = results[0].concat(results[1]);
+        events.forEach(sinkEvent);
+        const baseSegs = prev ? pruneSegments(prev.segments, cutoff) : [];
+        const times = events.map(function (ev) {
+          return ev.created;
+        });
+        let maxTime = 0;
+        for (let i = 0; i < times.length; i++) {
+          if (times[i] > maxTime) maxTime = times[i];
         }
+        perSession[session.id] = {
+          seen: job.seen,
+          // 会话 updated 也作为水位：只增用户消息导致的 updated 变化不会反复拉消息列表。
+          watermark: Math.max(stopAt, job.seen, maxTime),
+          segments: mergeSegments(baseSegs, times),
+        };
+        scanned++;
       } catch (e) {
         failed++;
         lastError = e;
+        // 失败时保留旧缓存条目（seen 保持旧值），下次仍会重试；千万不能让新扫描重复计入旧数据。
+        if (prev) {
+          perSession[session.id] = {
+            seen: prev.seen,
+            watermark: prev.watermark,
+            segments: pruneSegments(prev.segments, cutoff),
+          };
+        }
       }
     }
   }
 
   const workers = [];
-  const count = Math.min(CONCURRENCY, active.length);
+  const count = Math.min(CONCURRENCY, pending.length);
   for (let i = 0; i < count; i++) workers.push(worker());
   await Promise.all(workers);
 
-  if (active.length > 0 && scanned === 0) {
+  const covered = Object.keys(perSession).length;
+  if (active.length > 0 && covered === 0) {
     throw lastError || new Error("无法读取会话消息");
   }
+
+  // 最长会话：所有缓存/新扫会话的活动分段里，相邻消息间隔不超过 1 小时的最长时段。
+  let longestSessionMs = 0;
+  Object.keys(perSession).forEach(function (id) {
+    const span = longestOfSegments(perSession[id].segments);
+    if (span > longestSessionMs) longestSessionMs = span;
+  });
+
   return {
+    v: HEAT_CACHE_VERSION,
     days: days,
     hours: hours,
+    hoursDay: todayKey,
     sessions: active.length,
     scanned: scanned,
     failed: failed,
     longestSessionMs: longestSessionMs,
+    perSession: perSession,
+    savedAt: now,
   };
 }
 
 module.exports = {
+  HEAT_CACHE_VERSION: HEAT_CACHE_VERSION,
+  isHeatCache: isHeatCache,
   buildStatsPath: buildStatsPath,
   modelName: modelName,
   loadStats: loadStats,
